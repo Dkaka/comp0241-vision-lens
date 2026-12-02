@@ -189,20 +189,81 @@ test('registry: unique ids, valid params, defaults are fixed points of sanitise'
     ids.add(t.id);
     assert.ok(/^[a-z0-9_-]+$/i.test(t.id), 'id ' + t.id);
     for (const k of ['lecture', 'group', 'title', 'blurb', 'kind']) assert.ok(t[k], `${t.id}.${k}`);
-    assert.ok(t.kind === 'live' ? typeof t.run === 'function' : typeof t.runStill === 'function', t.id + ' entry point');
+    assert.ok(['live', 'still', 'pair', 'page'].includes(t.kind), t.id + ' kind');
+    if (t.kind === 'live') assert.equal(typeof t.run, 'function', t.id + ' run');
+    if (t.kind === 'still') assert.equal(typeof t.runStill, 'function', t.id + ' runStill');
+    if (t.kind === 'pair') {
+      for (const f of ['runPair', 'drawPair', 'pairText']) assert.equal(typeof t[f], 'function', `${t.id}.${f}`);
+      assert.ok(Array.isArray(t.photos) && t.photos.length === 2, t.id + ' photos');
+    }
+    if (t.kind === 'page') assert.ok(/^[a-z0-9_-]+\.html$/i.test(t.href), t.id + ' href is a relative page');
+    if ('drawOverlay' in t) assert.equal(typeof t.drawOverlay, 'function', t.id + ' drawOverlay');
+    assert.ok((t.params || []).filter((d) => d.type === 'point').length <= 1, t.id + ' at most one point param');
     const pids = new Set();
     for (const d of t.params) {
       assert.ok(!GLOBAL_KEYS.includes(d.id), `${t.id}.${d.id} clashes with a page key`);
       assert.ok(!pids.has(d.id), `${t.id}.${d.id} duplicate`);
       pids.add(d.id);
-      assert.ok(['range', 'select', 'toggle', 'kernel3'].includes(d.type), `${t.id}.${d.id} type`);
+      assert.ok(['range', 'select', 'toggle', 'kernel3', 'point'].includes(d.type), `${t.id}.${d.id} type`);
+      if (d.redrawOnly) assert.equal(t.kind, 'pair', `${t.id}.${d.id} redrawOnly is only used by pair techniques`);
       assert.deepEqual(sanitise(d, d.value), d.value, `${t.id}.${d.id} default survives sanitise`);
       if (d.type === 'range') assert.ok(d.min <= d.value && d.value <= d.max, `${t.id}.${d.id} default in range`);
     }
   }
   const order = techniques.map((t) => t.lecture);
   assert.deepEqual(order, order.slice().sort(), 'sorted by lecture');
-  assert.equal(lectureGroups().length, 7);
+  assert.equal(lectureGroups().length, 8);
+});
+
+test('registry: new 3A / 4A / 4B / 8A entries are in lecture order', () => {
+  const ids = techniques.map((t) => t.id);
+  const at = (id) => { const i = ids.indexOf(id); assert.ok(i >= 0, 'missing ' + id); return i; };
+  assert.ok(at('kmeans') < at('region-grow') && at('region-grow') < at('connected-components'));
+  assert.ok(at('connected-components') < at('box'));
+  assert.ok(at('canny') < at('hough-lines') && at('hough-lines') < at('harris'));
+  assert.ok(at('harris') < at('sift-keypoints') && at('sift-keypoints') < at('sift-matching') && at('sift-matching') < at('radial'));
+  assert.equal(ids[ids.length - 1], 'icp');
+  assert.equal(byId['region-grow'].params.find((d) => d.type === 'point').id, 'seed');
+  assert.equal(byId['sift-keypoints'].kind, 'still');
+  assert.equal(byId['sift-matching'].kind, 'pair');
+  assert.ok(byId['sift-matching'].params.find((d) => d.id === 'ratio').redrawOnly);
+  const g = lectureGroups().map((l) => `${l.id} ${l.name}`);
+  for (const chip of ['3A Segmentation', '4A Edges', '4B Features', '8A Point clouds']) assert.ok(g.includes(chip), chip);
+});
+
+test('point params: sanitise, hash round trip', () => {
+  const def = { id: 'seed', type: 'point', value: { x: 0.5, y: 0.5 } };
+  assert.deepEqual(sanitise(def, '0.25,0.75'), { x: 0.25, y: 0.75 });
+  assert.deepEqual(sanitise(def, { x: 2, y: -1 }), { x: 1, y: 0 });
+  assert.deepEqual(sanitise(def, { x: 0.123456, y: 0.5 }), { x: 0.123, y: 0.5 });
+  assert.deepEqual(sanitise(def, 'abc'), { x: 0.5, y: 0.5 });
+  assert.deepEqual(sanitise(def, '0.1,x'), { x: 0.5, y: 0.5 });
+  assert.notEqual(sanitise(def, 'junk'), def.value, 'the default is copied, not shared');
+  const t = byId['region-grow'];
+  const p = paramDefaults(t);
+  assert.ok(!buildHash(t, p).includes('seed='), 'default seed left out');
+  p.seed = { x: 0.2, y: 0.8 };
+  const hash = buildHash(t, p);
+  assert.ok(hash.includes('seed=0.2%2C0.8'), hash);
+  assert.deepEqual(parseHash(hash, byId).params.seed, { x: 0.2, y: 0.8 });
+  assert.equal(parseHash('#t=icp', byId).techId, 'icp', 'parseHash accepts it; main.js ignores kind page');
+});
+
+await atest('region-grow runStill uses the seed param', async () => {
+  const img = makeTestImage(160, 120);
+  const p = { ...paramDefaults(byId['region-grow']), seed: { x: 0.05, y: 0.05 } };
+  const out = await byId['region-grow'].runStill(img, p, makeHelpers());
+  assert.equal(out.image.width, 160);
+  assert.match(out.text, /seed at \(8, 6\)/);
+});
+
+await atest('sift-keypoints returns overlayData that survives structured cloning', async () => {
+  const img = makeTestImage(320, 240);
+  const out = await byId['sift-keypoints'].runStill(img, paramDefaults(byId['sift-keypoints']), makeHelpers());
+  assert.ok(out.overlayData && out.overlayData.keypoints.length > 0);
+  const back = structuredClone(out.overlayData);
+  assert.equal(back.keypoints.length, out.overlayData.keypoints.length);
+  assert.match(out.text, /keypoints/);
 });
 
 // ---- test image ------------------------------------------------------------------------

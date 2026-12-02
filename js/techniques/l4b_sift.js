@@ -256,7 +256,7 @@ export const techniques = [
     id: 'sift-keypoints', lecture: '4B', group: 'Features', title: 'SIFT keypoints',
     blurb: 'Keypoints are extrema of the difference of Gaussians across position and scale, ' +
            'kept only if they have enough contrast and are not on an edge. ' +
-           'Each circle grows with the keypoint scale σ and its tick shows the dominant gradient orientation.',
+           'A circle’s radius follows the keypoint scale σ and its tick the dominant gradient orientation.',
     kind: 'still',
     params: [
       { id: 'view', label: 'Show', type: 'select', value: 'kept', options: [

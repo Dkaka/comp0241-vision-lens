@@ -169,7 +169,7 @@ function slider(label, { min, max, step, value, fmt, name }) {
 
 export function mountIcpView(container, options = {}) {
   const colours = { target: '#000000', source: '#e30613', background: '#ffffff', ...(options.colours || {}) };
-  const params = { maxDist: 0.2, keep: 0.8, subsample: 4, offsetDeg: 0, offsetM: 0, method: 'point', lines: false };
+  const params = { maxDist: 0.2, keep: 0.8, subsample: 4, offsetDeg: 0, offsetM: 0, method: 'plane', lines: false };
 
   // ---- DOM
   const canvas = el('canvas', { class: 'icp-canvas', 'aria-label': 'Point clouds: target in black, moving cloud in red' });
@@ -201,8 +201,9 @@ export function mountIcpView(container, options = {}) {
   const sRot = slider('start offset, rotation', { min: 0, max: 30, step: 1, value: params.offsetDeg, fmt: (v) => `${v} °`, name: 'offsetDeg' });
   const sTr = slider('start offset, translation', { min: 0, max: 0.5, step: 0.01, value: params.offsetM, fmt: (v) => `${v.toFixed(2)} m`, name: 'offsetM' });
 
-  const mPoint = el('button', { class: 'icp-seg', type: 'button', 'aria-pressed': 'true', text: 'point-to-point' });
-  const mPlane = el('button', { class: 'icp-seg', type: 'button', 'aria-pressed': 'false', text: 'point-to-plane' });
+  // point-to-plane is the default: it converges in about 20 iterations, point-to-point needs about 200
+  const mPoint = el('button', { class: 'icp-seg', type: 'button', 'aria-pressed': String(params.method === 'point'), text: 'point-to-point' });
+  const mPlane = el('button', { class: 'icp-seg', type: 'button', 'aria-pressed': String(params.method === 'plane'), text: 'point-to-plane' });
   const methodRow = el('div', { class: 'icp-method', role: 'group', 'aria-label': 'Error metric' }, mPoint, mPlane);
   const linesBox = el('input', { type: 'checkbox' });
   const linesRow = el('label', { class: 'icp-check' }, linesBox, el('span', { text: 'show some pairs' }));

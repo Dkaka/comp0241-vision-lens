@@ -114,6 +114,12 @@ export function createUI(h) {
       lab.appendChild(b);
       out.remove();
       set = (v) => { state = !!v; b.setAttribute('aria-pressed', state ? 'true' : 'false'); };
+    } else if (def.type === 'point') {
+      // not a control: the value is set by tapping the frozen image (main.js)
+      row.classList.add('inline');
+      lab.querySelector('.ctl-name').innerHTML = def.hint || 'Tap the image to set the seed';
+      lab.appendChild(out);
+      set = (v) => { out.textContent = v ? `${Number(v.x).toFixed(2)}, ${Number(v.y).toFixed(2)}` : ''; };
     } else if (def.type === 'kernel3') {
       out.remove();
       let k = value.slice();
@@ -161,7 +167,9 @@ export function createUI(h) {
     for (const L of h.groups) {
       const b = el('button', { type: 'button', class: 'lec', 'data-lecture': L.id }, `<span class="num">${L.id}</span> ${L.name}`);
       b.addEventListener('click', () => {
-        if (current && current.lecture === L.id) return;
+        if (current && current.lecture === L.id) { showLecture(L.id); return; }
+        // a lecture whose first entry opens another page only shows its chips
+        if (L.techniques[0].kind === 'page') { showLecture(L.id); markTech(); return; }
         h.onTechnique(L.techniques[0].id);
       });
       lecturesNav.appendChild(b);
@@ -175,7 +183,8 @@ export function createUI(h) {
     techsRow.innerHTML = '';
     if (!L) return;
     for (const t of L.techniques) {
-      const b = el('button', { type: 'button', class: 'tech', 'data-tech': t.id }, t.title + (t.kind === 'still' ? ' <span class="still-mark">still</span>' : ''));
+      const mark = { still: 'still', pair: 'two photos', page: 'page' }[t.kind];
+      const b = el('button', { type: 'button', class: 'tech', 'data-tech': t.id }, t.title + (mark ? ` <span class="still-mark">${mark}</span>` : ''));
       b.addEventListener('click', () => h.onTechnique(t.id));
       techsRow.appendChild(b);
     }
@@ -183,10 +192,14 @@ export function createUI(h) {
     if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
+  function markTech() {
+    [...techsRow.children].forEach((b) => b.setAttribute('aria-pressed', current && b.dataset.tech === current.id ? 'true' : 'false'));
+  }
+
   ui.setTechnique = (t, params) => {
     current = t;
     if (currentLecture !== t.lecture) showLecture(t.lecture);
-    [...techsRow.children].forEach((b) => b.setAttribute('aria-pressed', b.dataset.tech === t.id ? 'true' : 'false'));
+    markTech();
     $('#title').textContent = t.title;
     $('#chip').textContent = `${t.lecture} ${t.group}`;
     controls.innerHTML = '';
@@ -253,11 +266,36 @@ export function createUI(h) {
   });
 
   // ---- sheet -------------------------------------------------------------------------
+  // Tapping the handle row folds the sheet down to that row alone.
   const grip = $('#grip');
-  grip.addEventListener('click', () => {
-    const collapsed = sheet.classList.toggle('collapsed');
-    grip.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-  });
+  ui.setCollapsed = (on) => {
+    sheet.classList.toggle('collapsed', !!on);
+    grip.setAttribute('aria-expanded', on ? 'false' : 'true');
+  };
+  grip.addEventListener('click', () => ui.setCollapsed(!sheet.classList.contains('collapsed')));
+
+  // ---- two-photo techniques ------------------------------------------------------
+  ui.setPairMode = (on) => {
+    $('#pair').hidden = !on;
+    app.classList.toggle('pair-mode', !!on);
+  };
+  /** Thumbnail of a captured photo ('A' or 'B'), or null to clear it. */
+  ui.setPairThumb = (which, img) => {
+    const c = $('#thumb-' + which);
+    const slot = c.closest('.pair-slot');
+    slot.classList.toggle('has', !!img);
+    if (!img) { c.width = 1; c.height = 1; c.getContext('2d').clearRect(0, 0, 1, 1); return; }
+    c.width = img.width; c.height = img.height;
+    c.getContext('2d').putImageData(img instanceof ImageData ? img : new ImageData(img.data, img.width, img.height), 0, 0);
+  };
+  /** showing: the matches canvas is up; ready: both photos and a result exist. */
+  ui.setPairView = (showing, ready) => {
+    app.classList.toggle('pair-on', !!showing);
+    $('#pair-view').hidden = !showing;
+    const b = $('#btn-pairview');
+    b.disabled = !ready;
+    b.textContent = showing ? 'Recapture' : 'Matches';
+  };
 
   // ---- actions ---------------------------------------------------------------------
   app.addEventListener('click', (e) => {

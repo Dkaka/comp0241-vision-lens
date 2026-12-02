@@ -32,7 +32,18 @@ export function snapRange(def, v) {
   return x;
 }
 
-function cloneValue(v) { return Array.isArray(v) ? v.slice() : v; }
+function cloneValue(v) {
+  if (Array.isArray(v)) return v.slice();
+  if (v && typeof v === 'object') return { ...v };
+  return v;
+}
+
+/** A coordinate in 0..1, rounded to 3 decimals; NaN when not a finite number. */
+function unit(v) {
+  const x = typeof v === 'number' ? v : Number(String(v).trim());
+  if (v === '' || v == null || !Number.isFinite(x)) return NaN;
+  return Number(Math.min(1, Math.max(0, x)).toFixed(3));
+}
 
 /** Default parameter values of a technique. */
 export function paramDefaults(tech) {
@@ -74,6 +85,14 @@ export function sanitise(def, raw) {
       }
       return out;
     }
+    case 'point': {
+      // {x, y} or 'x,y', both in 0..1 image coordinates (x right, y down)
+      let x, y;
+      if (raw && typeof raw === 'object') { x = unit(raw.x); y = unit(raw.y); }
+      else { const parts = String(raw).split(','); if (parts.length === 2) { x = unit(parts[0]); y = unit(parts[1]); } }
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return cloneValue(def.value);
+      return { x, y };
+    }
     default:
       return def.value;
   }
@@ -82,11 +101,13 @@ export function sanitise(def, raw) {
 export function encodeValue(def, v) {
   if (def.type === 'toggle') return v ? '1' : '0';
   if (def.type === 'kernel3') return v.join(',');
+  if (def.type === 'point') return `${v.x},${v.y}`;
   return String(v);
 }
 
 function sameValue(a, b) {
   if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((x, i) => x === b[i]);
+  if (a && b && typeof a === 'object' && typeof b === 'object') return a.x === b.x && a.y === b.y;
   return a === b;
 }
 

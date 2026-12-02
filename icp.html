@@ -1,29 +1,36 @@
 <!doctype html>
 <html lang="en-GB">
 <head>
+<script>if (location.protocol === "http:" && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) location.replace("https:" + location.href.slice(5));</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#ffffff">
 <title>ICP · COMP0241 Vision Lens</title>
+<meta name="color-scheme" content="light">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23fff'/%3E%3Cpath d='M0 0h4v4H0zM8 0h4v4H8zM4 4h4v4H4zM12 4h4v4h-4zM0 8h4v4H0zM8 8h4v4H8zM4 12h4v4H4zM12 12h4v4h-4z'/%3E%3Ccircle cx='8' cy='8' r='1.6' fill='%23e30613'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="icp.css">
 </head>
 <body class="icp-page">
 <header class="icp-bar">
   <span class="icp-tag">COMP0241 / Vision Lens</span>
-  <h1 class="icp-title">ICP</h1>
-  <span class="icp-chip">8A Point clouds</span>
+  <div class="icp-now"><span class="icp-chip">8A Point clouds</span><h1 class="icp-title">ICP</h1></div>
+  <a id="icp-back" class="icp-back" href="./">Back to the lens</a>
 </header>
 <main id="icp-root" class="icp-root"></main>
 
 <template id="icp-intro">
   <p class="icp-intro">Two depth frames of the same room, taken about 12&nbsp;cm and 6° apart. Each iteration pairs every red point <i>p</i><sub>i</sub> with its nearest black point <i>q</i><sub>i</sub> closer than <i>d</i>, then picks the rigid motion that minimises
-  <span class="icp-eq">&Sigma;<sub>i</sub> &#8214;<i>R</i><i>p</i><sub>i</sub> + <i>t</i> &minus; <i>q</i><sub>i</sub>&#8214;<sup>2</sup></span>
-  (point-to-plane uses <span class="icp-eq">&Sigma;<sub>i</sub> ((<i>R</i><i>p</i><sub>i</sub> + <i>t</i> &minus; <i>q</i><sub>i</sub>) &middot; <i>n</i><sub>i</sub>)<sup>2</sup></span> with the surface normal <i>n</i><sub>i</sub>), moves the red cloud and repeats.</p>
+  <span class="icp-eq">&Sigma;<sub>i</sub> ((<i>R</i><i>p</i><sub>i</sub> + <i>t</i> &minus; <i>q</i><sub>i</sub>) &middot; <i>n</i><sub>i</sub>)<sup>2</sup></span>, with <i>n</i><sub>i</sub> the surface normal at <i>q</i><sub>i</sub> (point-to-point minimises
+  <span class="icp-eq">&Sigma;<sub>i</sub> &#8214;<i>R</i><i>p</i><sub>i</sub> + <i>t</i> &minus; <i>q</i><sub>i</sub>&#8214;<sup>2</sup></span> instead and needs many more iterations), moves the red cloud and repeats.</p>
 </template>
 
 <script type="module">
 import { mountIcpView } from './js/icp/view.js';
 import { loadDepthPair } from './js/icp/data.js';
+
+// Back link: return to the lens with the query and hash it was opened from (?from=…), if any.
+const from = new URLSearchParams(location.search).get('from') || '';
+if (/^[?#]/.test(from)) document.getElementById('icp-back').setAttribute('href', './' + from);
 
 const root = document.getElementById('icp-root');
 try {

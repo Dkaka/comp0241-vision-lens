@@ -2,7 +2,8 @@
 
 A phone-first page that shows the camera full-screen and applies the COMP0241 image-processing
 techniques live with WebGL2 shaders. A frame can be frozen, or a photo loaded, and the same
-techniques (plus CPU "still" methods) run on the still image.
+techniques (plus CPU "still" methods) run on the still image. SIFT matching works on two captured
+photos, and the ICP entry (8A) opens a separate point-cloud page, `icp.html`.
 
 Served by GitHub Pages at <https://dkaka.github.io/comp0241-vision-lens/>. Every URL in the page is
 relative, so it works from that sub-path and from any local server.
@@ -26,7 +27,7 @@ URL switches:
 | --- | --- |
 | `?src=test` | Start on the procedural test image, no camera prompt. |
 | `?fmt=8` | Force RGBA8 render targets (the fallback when half-float targets are unavailable). |
-| `#t=canny&sigma=1.5&…` | Technique id and any non-default parameters; written back as you change things. Values are sanitised on load. |
+| `#t=canny&sigma=1.5&…` | Technique id and any non-default parameters; written back as you change things. Values are sanitised on load. A `point` param is written as `seed=0.383,0.534`. `#t=icp` (a page entry) is ignored. |
 | `#…&q=720&hist=1&hm=rgb&cmp=0&fit=contain` | Page options: quality (480/720/960/1280), histogram panel, histogram of grey/rgb, compare wipe, fill/whole image. |
 
 ## Files
@@ -34,20 +35,28 @@ URL switches:
 ```
 index.html             shell, start screen, messages (<template data-msg>) and extra About text (<template data-about>)
 lens.css               styles (tokens from the COMP0241 lab tutorials)
-js/main.js             state, URL hash, wiring, render loop, still-job dispatch, window.__lens
+js/main.js             state, URL hash, wiring, render loop, still/pair job dispatch, taps, window.__lens
 js/camera.js           getUserMedia, front/rear switch, photo import, error mapping
 js/gl.js               WebGL2 wrapper used by every technique (API below)
-js/ui.js               picker, controls generated from params, view options, wipe, histogram panel
+js/ui.js               picker, controls generated from params, view options, wipe, histogram panel, pair bar
 js/params.js           pure: defaults, sanitise, hash parse/build
 js/hist.js             pure: histograms, CDF, equalisation / stretch / auto-contrast LUTs
 js/stillhelpers.js     pure: helpers passed to runStill (also seeded RNG)
-js/worker.js           module worker that runs still techniques
+js/worker.js           module worker that runs still and pair techniques
 js/testimage.js        deterministic 640 × 480 test image
-js/techniques/index.js registry, ordered by lecture
+js/techniques/index.js registry, ordered by lecture (also the 8A ICP page entry)
 js/techniques/common.js shared GPU blocks: grey, separable Gaussian/box, Sobel GLSL
-js/techniques/l2a.js … l6a.js  one file per lecture
-tools/check.sh         node syntax check of every module + unit tests
-tools/test.mjs         unit tests (histogram/LUT, k-means, hash sanitising, registry, test image)
+js/techniques/l2a.js … l6a.js  one file per lecture (default export)
+js/techniques/l3a_region.js, l4a_hough.js, l4b_sift.js  CPU techniques (named export `techniques`)
+js/cpu/                pure CPU cores: region.js (region growing, components), hough.js, sift.js, twoview.js
+icp.html, icp.css      ICP page; links back to the lens (?from= carries the lens query and hash)
+js/icp/                ICP maths (icp.js), its worker, data loader and the WebGL2 view (view.js)
+data/icp/              bundled depth pair used by icp.html
+tools/check.sh         node syntax check of js/, js/techniques, js/cpu, js/icp, tools + all four test files
+tools/test.mjs         unit tests (histogram/LUT, k-means, params incl. point, hash, registry, test image)
+tools/test_stills.mjs  region growing, connected components, Hough
+tools/test_sift.mjs    SIFT and two-view geometry
+tools/test_icp.mjs     ICP
 ```
 
 Run the checks with `sh tools/check.sh` (Node 18+).
@@ -55,7 +64,8 @@ Run the checks with `sh tools/check.sh` (Node 18+).
 ## Adding a technique
 
 A technique is a plain object exported in the default array of a lecture file
-(`js/techniques/lXX.js`). New files must be imported in `js/techniques/index.js`; the registry
+(`js/techniques/lXX.js`), or in a named `techniques` array. New files must be imported in
+`js/techniques/index.js`; the registry
 sorts by the `LECTURES` order there (add a lecture entry for a new lecture). Technique modules must
 not touch the DOM or `window` at import time: the worker imports the same registry.
 
@@ -66,7 +76,7 @@ not touch the DOM or `window` at import time: the worker imports the same regist
   group: 'Edges',
   title: 'Canny',
   blurb: '…',                  // one or two sentences + the formula, HTML allowed. Shown under "About".
-  kind: 'live' | 'still',
+  kind: 'live' | 'still' | 'pair' | 'page',
   params: [ /* see below */ ],
 
   // optional
@@ -78,9 +88,22 @@ not touch the DOM or `window` at import time: the worker imports the same regist
   overlay(ctx2d, info, p),     // optional 2-D drawing above the image
 
   // kind 'still'
-  async runStill(imageData, p, helpers) -> { image?, text?, overlay? },
+  async runStill(imageData, p, helpers) -> { image?, text?, overlay?, overlayData? },
+  drawOverlay(ctx2d, w, h, overlayData, p),   // optional, main thread, draws overlayData
+
+  // kind 'pair' (two photos)
+  photos: ['A', 'B'],
+  async runPair(imageA, imageB, p, helpers) -> { overlayData, text? },   // worker-safe
+  drawPair(ctx2d, w, h, overlayData, p),      // main thread: draws both photos and the result
+  pairText(overlayData, ratio) -> string,     // main thread: the status line, recomputed on redraw
+
+  // kind 'page' (a separate page, e.g. ICP)
+  href: 'icp.html',            // relative; opened as href?from=<lens query + hash>, camera stopped first
 }
 ```
+
+Kinds `pair` and `page` are new; the WebXR mode and anything else that only handles `live`
+techniques should skip other kinds.
 
 Extra About text can go in `index.html` as `<template data-about="<id>">…</template>`; it is shown
 after the blurb. Everything is optional except the blurb.
@@ -93,6 +116,11 @@ after the blurb. Everything is optional except the blurb.
 | `select` | `options: [{value, label}]` (label may be HTML), `value` | string; ≤ 5 options → segmented control, else `<select>` |
 | `toggle` | `value` | boolean |
 | `kernel3` | `value` (9 numbers, row-major, top row first), `presets?: [{label, value}]` | number[9], each clamped to ±32 |
+| `point` | `value: {x, y}`, `hint?` | `{x, y}` in 0–1 image coordinates (x right, y down), 3 decimals. Not a control: the row shows the hint (default "Tap the image to set the seed") and the value. A tap on the image (not a drag, not on a panel or the wipe handle) sets it and re-runs; on live video the tap freezes the frame first. At most one per technique. |
+
+Select options may be `[{value, label}]` or plain values. Any param may set `redrawOnly: true`
+(pair techniques): changing it calls `drawPair` again without recomputing, and it is left out of
+the recompute key. Other param changes recompute, debounced by 300 ms.
 
 Every param has `id` and `label` (label may be HTML). Param ids must not be one of the page's hash
 keys `t, q, hist, hm, cmp, fit` (`tools/test.mjs` checks this). Defaults must survive
@@ -139,6 +167,24 @@ when params change. Return (or resolve to):
   `{type: 'cross', x, y, size?}`, `{type: 'polyline', points: [x0, y0, x1, y1, …], closed?}`,
   `{type: 'text', x, y, text}`; each may have `color` (CSS, default the accent red) and `width`
   (CSS px, default 1.5).
+* `overlayData` — alternatively, any structured-cloneable data (typed arrays are fine). The shell
+  calls the entry's own `drawOverlay(ctx, w, h, overlayData, p)` on the main thread, with the
+  context translated and scaled so that a `w × h` box in CSS px is exactly the displayed image
+  (the whole image, stretched). Only data crosses the worker boundary; the function is looked up
+  on the registry entry.
+
+Without `image`, the original is shown under the overlay.
+
+### Pair techniques: `runPair(imageA, imageB, p, helpers)`
+
+The sheet shows **Capture A** and **Capture B** (with thumbnails) and a **Matches / Recapture**
+button. A capture grabs the current camera frame, frozen frame or photo as ImageData with the long
+side ≤ 480 px. With the test image (`?src=test`), Capture B gives a fixed rotated (12°), scaled
+(0.8) and shifted copy, so the flow can be checked without a camera. With both photos the shell
+runs `runPair` in the worker (main-thread fallback as for stills), then shows a full-view 2-D
+canvas, sized to the part of the screen not covered by the bar and the sheet, and calls
+`drawPair` on it. `ImageData`-like objects in `overlayData.A.image` / `.B.image` are turned into
+real `ImageData` first. Recapture hides the canvas and returns to the camera.
 
 `helpers`: `progress(fraction)` (drives the busy bar), `makeImage(w, h, data?)`,
 `toGrey(img) -> Float32Array` (0–255, BT.601), `rng(seed) -> () => [0, 1)` (mulberry32).
@@ -213,9 +259,21 @@ __lens.setGlobal(key, value)  // q, hist, hm, cmp, fit
 __lens.renderOnce()           // -> {ok, error}
 __lens.readProcessed()        // -> {width, height, data: Uint8Array RGBA}, the processed image
 __lens.readOriginal()         // same for the working-resolution source
-__lens.waitStill()            // after renderOnce: Promise of the still-job result
+__lens.waitStill()            // after renderOnce: Promise of the still- or pair-job result
 __lens.useTestImage()
+__lens.capture('A' | 'B')     // pair techniques: capture from the current source -> boolean
+__lens.showPair(on)           // show / hide the matches view
+__lens.tapImage(clientX, clientY)  // as a tap on the image: sets a point param -> boolean
 ```
+
+## Layout notes
+
+The image is fitted (Fill or Whole image) into the part of the screen between the top bar and the
+controls sheet (left of the sheet on wide screens), so the sheet does not hide its lower part.
+The sheet is 34 % of the height by default; tapping its handle row folds it down to that row.
+The camera `<video>` stays in the layout at full size behind the opaque WebGL canvas (not 2 px,
+not transparent, not `display: none`), because some iOS versions stop delivering frames from a
+video they consider invisible.
 
 Example (all techniques compile and run): load `?src=test`, then
 

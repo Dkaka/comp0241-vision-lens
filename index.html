@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en-GB">
 <head>
+<script>if (location.protocol === "http:" && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) location.replace("https:" + location.href.slice(5));</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#ffffff">
@@ -13,9 +14,10 @@
 </head>
 <body>
 <div id="app" data-source="none">
+  <video id="video" playsinline muted autoplay aria-hidden="true"></video>
   <canvas id="view" aria-label="Processed image"></canvas>
   <canvas id="overlay" aria-hidden="true"></canvas>
-  <video id="video" playsinline muted autoplay aria-hidden="true"></video>
+  <canvas id="pair-view" aria-label="Two photos with their matches" hidden></canvas>
 
   <div id="wipe" class="wipe" hidden>
     <div class="wipe-line"></div>
@@ -52,6 +54,11 @@
       <button type="button" class="btn" data-action="photo">Photo</button>
       <button type="button" class="btn" id="btn-switch" data-action="switch" disabled>Switch</button>
       <button type="button" class="btn" data-action="reset">Reset</button>
+    </div>
+    <div id="pair" class="pair" hidden>
+      <button type="button" class="pair-slot" data-action="capA"><canvas id="thumb-A" width="1" height="1"></canvas><span>Capture A</span></button>
+      <button type="button" class="pair-slot" data-action="capB"><canvas id="thumb-B" width="1" height="1"></canvas><span>Capture B</span></button>
+      <button type="button" class="btn" id="btn-pairview" data-action="pairview" disabled>Matches</button>
     </div>
     <div id="sheet-body" class="sheet-body">
       <nav id="lectures" class="lectures" aria-label="Lectures"></nav>
@@ -90,6 +97,7 @@
 <template data-msg="cam-insecure">The camera needs a secure (https) address. Use the test image or load a photo.</template>
 <template data-msg="cam-unsupported">This browser does not give access to the camera. Use the test image or load a photo.</template>
 <template data-msg="cam-other">The camera could not start. Use the test image or load a photo.</template>
+<template data-msg="pair-nosource">There is no image to capture yet. Start the camera, load a photo or use the test image.</template>
 <template data-msg="photo-error">That file could not be opened as an image.</template>
 <template data-msg="no-webgl">This browser does not support WebGL2, which every technique here needs. Try a recent Safari, Chrome, Firefox or Edge.</template>
 <template data-msg="context-lost">The graphics context was reset. Waiting for it to come back…</template>
@@ -161,6 +169,25 @@
 <template data-about="harris">
   <p><i>M</i> = Σ<sub>w</sub> [<i>I<sub>x</sub></i>² <i>I<sub>x</sub>I<sub>y</sub></i>; <i>I<sub>x</sub>I<sub>y</sub></i> <i>I<sub>y</sub></i>²] with a Gaussian window of the chosen σ; gradients are Sobel / 8 on the 0–1 image. In the response view, white is <i>R</i> &gt; 0 (corner), black is <i>R</i> &lt; 0 (edge) and mid-grey is flat, on a log scale.</p>
   <p class="cv">OpenCV: <code>cv2.cornerHarris(grey, blockSize, 3, k)</code></p>
+</template>
+<template data-about="region-grow">
+  <p>In seed mode the region is every connected pixel within T of the seed; in mean mode the threshold follows the region as it grows, so it can creep across a slow shading.</p>
+  <p class="cv">OpenCV: <code>cv2.floodFill(img, mask, seed, 0, (T,)*3, (T,)*3, 4 | cv2.FLOODFILL_FIXED_RANGE)</code></p>
+</template>
+<template data-about="connected-components">
+  <p class="cv">OpenCV: <code>cv2.connectedComponentsWithStats(binary, connectivity=8)</code></p>
+</template>
+<template data-about="hough-lines">
+  <p>The accumulator view shows θ from 0° to 180° left to right and d from −d<sub>max</sub> to +d<sub>max</sub> top to bottom; each blue ring marks a reported line. Coarser bins give fewer, broader peaks.</p>
+  <p class="cv">OpenCV: <code>cv2.HoughLines(edges, 1, np.pi / 180, votes)</code></p>
+</template>
+<template data-about="sift-keypoints">
+  <p>In the extrema view grey circles failed the contrast test, orange ones lie on an edge and green ones passed both tests.</p>
+  <p class="cv">OpenCV: <code>cv2.SIFT_create(contrastThreshold=0.04, edgeThreshold=10).detect(grey, None)</code></p>
+</template>
+<template data-about="sift-matching">
+  <p>Two photos of the same scene from slightly different viewpoints give the most matches. Lowering the ratio keeps fewer but more reliable matches.</p>
+  <p class="cv">OpenCV: <code>cv2.BFMatcher().knnMatch(dA, dB, k=2)</code>, keep <code>m</code> when <code>m.distance &lt; ratio * n.distance</code></p>
 </template>
 <template data-about="radial">
   <p><b>Distort</b> shows what a lens with these coefficients does to the image. <b>Undistort</b> treats the input as distorted and removes it, as calibration does. The red grid is straight in the input image.</p>

@@ -20,7 +20,7 @@ export const techniques = [
     lecture: '3A',
     group: 'Segmentation',
     title: 'Region growing',
-    blurb: 'Tap a seed pixel. Its neighbours join the region while they stay close to the seed value, |I(q) &minus; I(s)| &le; T, or, in mean mode, close to the running mean of the region, |I(q) &minus; &mu;<sub>R</sub>| &le; T.',
+    blurb: 'Starting from a seed pixel, neighbours join the region while they stay close to the seed value, |I(q) &minus; I(s)| &le; T, or, in mean mode, close to the running mean of the region, |I(q) &minus; &mu;<sub>R</sub>| &le; T.',
     kind: 'still',
     params: [
       { id: 'seed', label: 'Seed (tap the image)', type: 'point', value: { x: 0.5, y: 0.5 } },

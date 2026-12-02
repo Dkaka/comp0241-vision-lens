@@ -49,10 +49,17 @@ button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   height: 100vh; height: 100dvh;
   overflow: hidden; background: var(--ground);
 }
-#view, #overlay { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-#view { touch-action: none; }
-#overlay { pointer-events: none; }
-#video { position: absolute; width: 2px; height: 2px; opacity: 0; pointer-events: none; left: 0; top: 0; }
+#view, #overlay, #pair-view { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#view { touch-action: none; z-index: 1; }
+#overlay { pointer-events: none; z-index: 2; }
+#pair-view { z-index: 3; background: var(--ground); touch-action: none; }
+/* The camera video stays in the layout at full size behind the (opaque) WebGL canvas: some iOS
+   versions stop delivering frames from a video that is tiny, transparent or display:none. */
+#video {
+  position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover;
+  z-index: 0; opacity: 1; pointer-events: none; background: var(--ground);
+}
+.pair-on .wipe, .pair-on .wipe-labels, .pair-on .hist { display: none !important; }
 
 /* ---- top bar ----------------------------------------------------------------- */
 .bar {
@@ -113,7 +120,7 @@ button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .busy { top: calc(var(--bar-h) + var(--sa-t) + 40px); display: flex; align-items: center; gap: 10px; padding: 8px 12px; font-size: 11px; letter-spacing: .08em; text-transform: uppercase; }
 .busy-bar { width: 90px; height: 4px; background: var(--ground); border: 1px solid var(--ink); position: relative; }
 .busy-bar span { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: var(--accent); }
-.still-text { bottom: calc(min(45dvh, 45vh) + 12px); padding: 6px 10px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.still-text { bottom: calc(var(--sheet-h, 34vh) + 10px); padding: 6px 10px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---- buttons ------------------------------------------------------------------------- */
 .btn {
@@ -129,20 +136,33 @@ button { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 /* ---- bottom sheet ----------------------------------------------------------------------- */
 .sheet {
   position: absolute; z-index: 25; left: 0; right: 0; bottom: 0;
-  max-height: 45vh; max-height: 45dvh;
+  max-height: 34vh; max-height: 34dvh;
   display: flex; flex-direction: column;
   border-top: var(--rule);
   padding: 0 calc(12px + var(--sa-r)) var(--sa-b) calc(12px + var(--sa-l));
 }
-.grip { display: block; width: 100%; height: 20px; border: 0; background: none; cursor: pointer; padding: 0; flex: none; }
-.grip span { display: block; width: 44px; height: 3px; margin: 8px auto 0; background: var(--ink); }
+.grip { display: block; width: 100%; height: 26px; border: 0; background: none; cursor: pointer; padding: 0; flex: none; }
+.grip span { display: block; width: 44px; height: 3px; margin: 10px auto 0; background: var(--ink); }
+.sheet.collapsed .grip { height: 30px; }
+.sheet.collapsed .grip span { width: 10px; height: 10px; background: none; border: solid var(--ink); border-width: 2px 2px 0 0; transform: rotate(-45deg); margin: 13px auto 0; }
 .actions { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; padding-bottom: 10px; flex: none; }
 .actions .btn { padding: 0 4px; }
 .sheet-body {
   overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
   border-top: var(--hair); padding: 10px 0 14px; min-height: 0;
 }
-.sheet.collapsed .sheet-body { display: none; }
+.sheet.collapsed .sheet-body, .sheet.collapsed .actions, .sheet.collapsed .pair { display: none; }
+
+/* two-photo techniques: capture slots with thumbnails */
+.pair { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; padding-bottom: 10px; flex: none; }
+.pair-slot {
+  display: flex; align-items: center; gap: 6px; min-height: 44px; padding: 3px 6px 3px 3px; border: var(--rule); background: var(--paper);
+  cursor: pointer; border-radius: 0; font: 500 10px/1 var(--mono); letter-spacing: .04em; text-transform: uppercase; min-width: 0;
+}
+.pair-slot canvas { flex: none; width: 36px; height: 27px; object-fit: contain; background: var(--ground); border: var(--hair); }
+.pair-slot.has { border-color: var(--accent); }
+.pair-slot span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pair .btn { padding: 0 8px; letter-spacing: .04em; }
 @media (min-width: 900px) {
   .sheet { left: auto; width: 420px; right: calc(12px + var(--sa-r)); bottom: 12px; border: var(--rule); max-height: calc(100dvh - var(--bar-h) - 40px); padding: 0 14px 0; }
   .still-text { bottom: 20px; left: 30%; }

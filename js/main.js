@@ -18,6 +18,10 @@ const overlay = document.getElementById('overlay');
 const octx = overlay.getContext('2d');
 const video = document.getElementById('video');
 const fileInput = document.getElementById('file');
+const pairCanvas = document.getElementById('pair-view');
+const bar = document.querySelector('header.bar');
+const sheet = document.getElementById('sheet');
+const PAIR_MAX = 480;   // long side of a captured photo for two-photo techniques
 
 // ---- state ------------------------------------------------------------------------
 const state = {
@@ -35,13 +39,17 @@ const state = {
   fps: 0,
   lastError: null,
   lost: false,
-  still: { key: null, jobId: 0, running: false, busy: false, shown: null, text: null, overlay: null, size: null, error: null },
+  still: { key: null, jobId: 0, running: false, busy: false, shown: null, text: null, overlay: null, overlayData: null,
+           hasImage: false, size: null, error: null },
+  // two-photo techniques: captured photos (ImageData, long side <= PAIR_MAX) and the last result
+  pair: { A: null, B: null, verA: 0, verB: 0, key: null, data: null, techId: null, text: null, showing: false, timer: 0 },
 };
 for (const t of techniques) state.params[t.id] = paramDefaults(t);
 
 function applyHash(hash) {
   const h = parseHash(hash, byId);
-  if (h.techId) { state.techId = h.techId; state.params[h.techId] = h.params; }
+  // kind 'page' entries open another page; they are never the current technique
+  if (h.techId && byId[h.techId].kind !== 'page') { state.techId = h.techId; state.params[h.techId] = h.params; }
   state.globals = h.globals;
 }
 applyHash(location.hash);
@@ -69,11 +77,13 @@ const loggedErrors = new Set();
 const DISPLAY = `
 uniform sampler2D u_proc;
 uniform sampler2D u_orig;
-uniform vec2 u_vis;
+uniform vec2 u_canvas;   // canvas size, px
+uniform vec2 u_off;      // image top-left on the canvas, px (y down)
+uniform vec2 u_size;     // image size on the canvas, px
 uniform float u_wipe;
 void main() {
-  vec2 s = vec2(v_uv.x, 1.0 - v_uv.y);
-  vec2 uv = (s - 0.5) * u_vis + 0.5;
+  vec2 px = vec2(v_uv.x, 1.0 - v_uv.y) * u_canvas;
+  vec2 uv = (px - u_off) / u_size;
   if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) {
     fragColor = vec4(0.957, 0.957, 0.957, 1.0);
     return;
@@ -84,6 +94,27 @@ void main() {
 
 function dpr() { return Math.min(window.devicePixelRatio || 1, 2); }
 
+// Part of the screen not covered by the top bar and the controls sheet (CSS px, relative to the
+// canvas). The image is fitted and centred in it, so the sheet does not hide its lower part.
+let visCss = null;
+function updateVisible() {
+  const cr = canvas.getBoundingClientRect();
+  if (!cr.width || !cr.height) { visCss = null; return; }
+  let top = 0, bottom = cr.height, left = 0, right = cr.width;
+  const br = bar.getBoundingClientRect();
+  top = Math.max(0, Math.min(cr.height, br.bottom - cr.top));
+  const sr = sheet.getBoundingClientRect();
+  let sheetH = 0;
+  if (sr.height > 0) {
+    if (sr.width > 0.7 * cr.width) { bottom = Math.min(bottom, sr.top - cr.top); sheetH = cr.bottom - sr.top; }
+    else if (sr.left > cr.left + cr.width / 2) right = Math.min(right, sr.left - cr.left - 12);
+  }
+  if (bottom - top < 0.25 * cr.height) { top = 0; bottom = cr.height; }
+  if (right - left < 0.25 * cr.width) { left = 0; right = cr.width; }
+  visCss = { x: left, y: top, w: right - left, h: bottom - top };
+  document.getElementById('app').style.setProperty('--sheet-h', Math.max(0, Math.round(sheetH)) + 'px');
+}
+
 function resize() {
   const r = canvas.getBoundingClientRect();
   const w = Math.max(1, Math.round(r.width * dpr()));
@@ -92,9 +123,10 @@ function resize() {
     canvas.width = w; canvas.height = h;
     overlay.width = w; overlay.height = h;
   }
+  updateVisible();
   dirty = true;
 }
-if (window.ResizeObserver) new ResizeObserver(resize).observe(canvas);
+if (window.ResizeObserver) { const ro = new ResizeObserver(resize); ro.observe(canvas); ro.observe(sheet); ro.observe(bar); }
 window.addEventListener('resize', resize);
 window.addEventListener('orientationchange', () => setTimeout(resize, 250));
 if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
@@ -105,11 +137,14 @@ function workSize(w, h) {
   return [Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))];
 }
 
+/** Image px -> canvas px: fit ('cover' fills, 'contain' shows all) into the visible part of the screen. */
 function viewMap(iw, ih) {
   const cw = canvas.width, ch = canvas.height;
-  const k = state.globals.fit === 'contain' ? Math.min(cw / iw, ch / ih) : Math.max(cw / iw, ch / ih);
-  const ox = (cw - iw * k) / 2, oy = (ch - ih * k) / 2;
-  return { k, ox, oy, vis: [cw / (iw * k), ch / (ih * k)], toCanvas: (x, y) => [ox + x * k, oy + y * k] };
+  const s = cw / Math.max(1, canvas.clientWidth || cw / dpr());
+  const v = visCss ? { x: visCss.x * s, y: visCss.y * s, w: visCss.w * s, h: visCss.h * s } : { x: 0, y: 0, w: cw, h: ch };
+  const k = state.globals.fit === 'contain' ? Math.min(v.w / iw, v.h / ih) : Math.max(v.w / iw, v.h / ih);
+  const ox = v.x + (v.w - iw * k) / 2, oy = v.y + (v.h - ih * k) / 2;
+  return { k, ox, oy, toCanvas: (x, y) => [ox + x * k, oy + y * k] };
 }
 
 function currentUpload() {
@@ -154,22 +189,29 @@ function renderFrame() {
   const p = state.params[t.id];
   const still = isStill();
   let out = work;
+  let stillShown = false;
   state.lastError = null;
   if (t.kind === 'live') {
     try { out = t.run(g, work, p, { still, frame: g.frame }) || work; } catch (e) { reportError(e); out = work; }
-  } else if (still) {
+  } else if (t.kind === 'still' && still) {
     scheduleStill(t, p);
     const s = state.still;
     const tex = g.named('lens.still');
-    if (tex && s.shown && s.shown.techId === t.id && s.shown.srcVersion === srcVersion) out = tex;
+    if (s.shown && s.shown.techId === t.id && s.shown.srcVersion === srcVersion) {
+      stillShown = true;
+      if (s.hasImage && tex) out = tex;   // a result with only overlay data is drawn over the original
+    }
+  } else if (t.kind === 'pair') {
+    schedulePair(t, p);
   }
   lastOut = out;
   lastWork = work;
   const vm = viewMap(ww, wh);
   try {
-    g.draw(DISPLAY, { u_proc: out, u_orig: work, u_vis: vm.vis, u_wipe: state.globals.cmp ? state.wipeX : -1 }, null);
+    g.draw(DISPLAY, { u_proc: out, u_orig: work, u_canvas: [canvas.width, canvas.height], u_off: [vm.ox, vm.oy],
+      u_size: [ww * vm.k, wh * vm.k], u_wipe: state.globals.cmp ? state.wipeX : -1 }, null);
   } catch (e) { reportError(e); }
-  drawOverlay(t, p, vm, out);
+  drawOverlay(t, p, vm, stillShown);
   if (state.globals.hist) {
     const small = g.read(out, HIST_W, Math.max(1, Math.round(HIST_W * out.height / out.width)));
     const h = histograms(small.data);
@@ -179,10 +221,11 @@ function renderFrame() {
 }
 
 let overlayUsed = false;
-function drawOverlay(t, p, vm, out) {
+function drawOverlay(t, p, vm, stillShown) {
   if (overlayUsed) { octx.setTransform(1, 0, 0, 1, 0, 0); octx.clearRect(0, 0, overlay.width, overlay.height); overlayUsed = false; }
-  const shapes = t.kind === 'still' && out === g.named('lens.still') ? state.still.overlay : null;
-  if (!t.overlay && !shapes) return;
+  const shapes = stillShown ? state.still.overlay : null;
+  const data = stillShown && typeof t.drawOverlay === 'function' ? state.still.overlayData : null;
+  if (!t.overlay && !shapes && !data) return;
   overlayUsed = true;
   const info = {
     canvasWidth: overlay.width, canvasHeight: overlay.height, dpr: dpr(),
@@ -199,6 +242,13 @@ function drawOverlay(t, p, vm, out) {
   try {
     if (t.overlay) t.overlay(octx, info, p);
     if (shapes) drawShapes(octx, shapes, info, state.still.size);
+    if (data) {
+      // drawOverlay(ctx, w, h, data, p) draws for a w × h CSS-px box showing the whole image
+      const d = info.dpr;
+      octx.translate(vm.ox, vm.oy);
+      octx.scale(d, d);
+      t.drawOverlay(octx, state.work.width * vm.k / d, state.work.height * vm.k / d, data, p);
+    }
   } catch (e) { reportError(e); }
   octx.restore();
 }
@@ -253,7 +303,13 @@ function getWorker() {
   return worker;
 }
 
-function stillKey(t, p) { return `${t.id}|${srcVersion}|${state.globals.q}|${JSON.stringify(p)}`; }
+/** Params that change the computed result (those marked redrawOnly only change the drawing). */
+function computeParams(t, p) {
+  const o = {};
+  for (const d of t.params || []) if (!d.redrawOnly) o[d.id] = p[d.id];
+  return o;
+}
+function stillKey(t, p) { return `${t.id}|${srcVersion}|${state.globals.q}|${JSON.stringify(computeParams(t, p))}`; }
 
 function scheduleStill(t, p) {
   const s = state.still;
@@ -274,8 +330,13 @@ function runStillJob(t, p) {
   const img = g.read(work, Math.round(work.width * k), Math.round(work.height * k));
   const s = state.still;
   const id = ++s.jobId;
-  const payload = { id, techId: t.id, srcVersion, params: p,
-    image: { width: img.width, height: img.height, data: new Uint8ClampedArray(img.data.buffer) } };
+  dispatch({ id, techId: t.id, srcVersion, params: p,
+    image: { width: img.width, height: img.height, data: new Uint8ClampedArray(img.data.buffer) } });
+}
+
+/** Send a job (still or pair) to the worker, or run it here when module workers are unavailable. */
+function dispatch(payload) {
+  const s = state.still;
   s.pending = payload;
   s.busy = true;
   ui.setBusy(true, 0);
@@ -283,19 +344,25 @@ function runStillJob(t, p) {
   if (w && s.running) { w.terminate(); worker = null; w = getWorker(); }
   if (w) {
     s.running = true;
-    w.postMessage({ id, techId: t.id, image: payload.image, params: p });
+    const { srcVersion: _v, ...msg } = payload;
+    w.postMessage(msg);
   } else {
     runInline(payload);
   }
 }
 
+const copyImage = (im) => makeImage(im.width, im.height, new Uint8ClampedArray(im.data));
+
 async function runInline(payload) {
   const t = byId[payload.techId];
   const id = payload.id;
   try {
-    const img = makeImage(payload.image.width, payload.image.height, new Uint8ClampedArray(payload.image.data));
-    const res = (await t.runStill(img, payload.params, makeHelpers((f) => onStillMessage({ id, progress: f })))) || {};
-    onStillMessage({ id, ok: true, result: { image: res.image || null, text: res.text || null, overlay: Array.isArray(res.overlay) ? res.overlay : null } });
+    const helpers = makeHelpers((f) => onStillMessage({ id, progress: f }));
+    const res = (payload.pair
+      ? await t.runPair(copyImage(payload.imageA), copyImage(payload.imageB), payload.params, helpers)
+      : await t.runStill(copyImage(payload.image), payload.params, helpers)) || {};
+    onStillMessage({ id, ok: true, result: { image: res.image || null, text: res.text == null ? null : String(res.text),
+      overlay: Array.isArray(res.overlay) ? res.overlay : null, overlayData: res.overlayData == null ? null : res.overlayData } });
   } catch (e) {
     onStillMessage({ id, ok: false, error: String((e && e.message) || e) });
   }
@@ -311,17 +378,22 @@ function onStillMessage(m) {
   s.busy = false;
   s.pending = null;
   ui.setBusy(false);
-  if (m.ok) {
+  if (m.ok && job && job.pair) {
+    onPairResult(job, m.result || {});
+    s.error = null;
+  } else if (m.ok) {
     const r = m.result || {};
+    s.hasImage = !!r.image;
     if (r.image && !state.lost) {
       g.upload('lens.still', r.image, { mipmap: false });
       s.size = { width: r.image.width, height: r.image.height };
-    }
+    } else if (!r.image) s.size = null;
     s.text = r.text || null;
     s.overlay = r.overlay || null;
+    s.overlayData = r.overlayData || null;
     s.error = null;
     s.shown = { techId: job ? job.techId : state.techId, srcVersion: job ? job.srcVersion : srcVersion };
-    ui.setStillText(s.text);
+    if (!job || job.techId === state.techId) ui.setStillText(s.text);
   } else {
     s.error = m.error;
     state.lastError = m.error;
@@ -336,8 +408,131 @@ function resetStill() {
   const s = state.still;
   clearTimeout(s.timer);
   s.queued = false;
-  s.key = null; s.shown = null; s.text = null; s.overlay = null;
-  ui.setStillText(null);
+  s.key = null; s.shown = null; s.text = null; s.overlay = null; s.overlayData = null; s.hasImage = false;
+  if (byId[state.techId].kind !== 'pair') ui.setStillText(null);
+}
+
+// ---- two-photo techniques (kind 'pair') -------------------------------------------------
+const toImageData = (im) => (typeof ImageData !== 'undefined' && !(im instanceof ImageData)
+  ? new ImageData(new Uint8ClampedArray(im.data), im.width, im.height) : im);
+
+/** Deterministic stand-in for a second view of the test image: rotated 12°, scaled 0.8, shifted. */
+function transformedCopy(img, deg = 12, scale = 0.8, dx = 18, dy = -10) {
+  const { width: w, height: h, data } = img;
+  const out = new Uint8ClampedArray(w * h * 4);
+  const c = Math.cos(deg * Math.PI / 180) / scale, sn = Math.sin(deg * Math.PI / 180) / scale;
+  const cx = w / 2, cy = h / 2;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      // inverse map: output pixel -> source pixel (bilinear)
+      const u = x - cx - dx, v = y - cy - dy;
+      const sx = c * u + sn * v + cx, sy = -sn * u + c * v + cy;
+      const o = (y * w + x) * 4;
+      const x0 = Math.floor(sx), y0 = Math.floor(sy);
+      if (x0 < 0 || y0 < 0 || x0 >= w - 1 || y0 >= h - 1) { out[o] = out[o + 1] = out[o + 2] = 244; out[o + 3] = 255; continue; }
+      const fx = sx - x0, fy = sy - y0;
+      const i = (y0 * w + x0) * 4, j = i + w * 4;
+      for (let k = 0; k < 3; k++) {
+        const top = data[i + k] * (1 - fx) + data[i + 4 + k] * fx;
+        const bot = data[j + k] * (1 - fx) + data[j + 4 + k] * fx;
+        out[o + k] = top * (1 - fy) + bot * fy;
+      }
+      out[o + 3] = 255;
+    }
+  }
+  return makeImage(w, h, out);
+}
+
+/** The current camera frame or still image as ImageData, long side <= PAIR_MAX. */
+function grabPhoto() {
+  if (!g || state.lost) return null;
+  if (state.source === 'camera' && !state.frozen && cam.frameReady(video)) g.upload('lens.src', video, { mipmap: true });
+  const up = g.named('lens.src');
+  if (!up || state.source === 'none') return null;
+  const k = Math.min(1, PAIR_MAX / Math.max(up.width, up.height));
+  const r = g.read(up, Math.max(1, Math.round(up.width * k)), Math.max(1, Math.round(up.height * k)));
+  return makeImage(r.width, r.height, new Uint8ClampedArray(r.data.buffer, r.data.byteOffset, r.data.byteLength));
+}
+
+function capture(which) {
+  if (which !== 'A' && which !== 'B') return false;
+  let img = grabPhoto();
+  if (!img) { ui.note(message('pair-nosource'), 4000); return false; }
+  if (which === 'B' && state.imageKind === 'test' && state.source === 'image') img = transformedCopy(img);
+  const P = state.pair;
+  P[which] = img;
+  P['ver' + which]++;
+  ui.setPairThumb(which, img);
+  if (!(P.A && P.B)) { P.data = null; showPair(false); updateHint(); }
+  dirty = true;
+  return true;
+}
+
+function schedulePair(t, p) {
+  const P = state.pair;
+  if (!P.A || !P.B) return;
+  const key = `${t.id}|${P.verA}|${P.verB}|${JSON.stringify(computeParams(t, p))}`;
+  if (key === P.key) return;
+  const fresh = !(P.data && P.techId === t.id && P.verKey === `${P.verA}|${P.verB}`);
+  P.key = key;
+  clearTimeout(P.timer);
+  state.still.queued = true;
+  P.timer = setTimeout(() => {
+    state.still.queued = false;
+    const s = state.still;
+    const id = ++s.jobId;
+    const copy = (im) => ({ width: im.width, height: im.height, data: new Uint8ClampedArray(im.data) });
+    dispatch({ id, techId: t.id, pair: true, verKey: `${P.verA}|${P.verB}`, params: JSON.parse(JSON.stringify(p)),
+      imageA: copy(P.A), imageB: copy(P.B) });
+  }, fresh ? 0 : 300);
+}
+
+function onPairResult(job, r) {
+  const P = state.pair;
+  const d = r.overlayData;
+  if (d && d.A && d.A.image) d.A.image = toImageData(d.A.image);
+  if (d && d.B && d.B.image) d.B.image = toImageData(d.B.image);
+  P.data = d || null;
+  P.techId = job.techId;
+  P.verKey = job.verKey;
+  P.text = r.text || null;
+  if (job.techId === state.techId) showPair(!!P.data);
+}
+
+function pairTextNow(t) {
+  const P = state.pair;
+  if (!P.data || P.techId !== t.id) return null;
+  const p = state.params[t.id];
+  return typeof t.pairText === 'function' ? t.pairText(P.data, +(p.ratio ?? 0.75)) : P.text;
+}
+
+function showPair(on) {
+  const P = state.pair;
+  const t = byId[state.techId];
+  P.showing = !!on && t.kind === 'pair' && !!P.data && P.techId === t.id;
+  ui.setPairView(P.showing, t.kind === 'pair' && !!P.data && P.techId === t.id);
+  ui.setStillText(t.kind === 'pair' ? pairTextNow(t) : null);
+  dirty = true;
+  if (P.showing) drawPairView();
+}
+
+function drawPairView() {
+  const P = state.pair;
+  const t = byId[state.techId];
+  if (!P.showing || typeof t.drawPair !== 'function') return;
+  const d = dpr();
+  const r = pairCanvas.getBoundingClientRect();
+  const w = Math.max(1, Math.round(r.width * d)), h = Math.max(1, Math.round(r.height * d));
+  if (pairCanvas.width !== w || pairCanvas.height !== h) { pairCanvas.width = w; pairCanvas.height = h; }
+  const c = pairCanvas.getContext('2d');
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.fillStyle = '#f4f4f4';
+  c.fillRect(0, 0, w, h);
+  const v = visCss || { x: 0, y: 0, w: r.width, h: r.height };
+  c.setTransform(d, 0, 0, d, 0, 0);
+  c.translate(v.x + 8, v.y + 8);
+  try { t.drawPair(c, Math.max(1, v.w - 16), Math.max(1, v.h - 16), P.data, state.params[t.id]); } catch (e) { reportError(e); }
+  ui.setStillText(pairTextNow(t));
 }
 
 // ---- actions --------------------------------------------------------------------------------
@@ -350,7 +545,8 @@ function updateHint() {
   const t = byId[state.techId];
   const needFreeze = t.kind === 'still' && state.source === 'camera' && !state.frozen;
   ui.showHint(needFreeze);
-  if (t.kind !== 'still') { ui.setStillText(null); ui.setBusy(false); }
+  if (t.kind === 'pair') ui.setStillText(pairTextNow(t));
+  else if (t.kind !== 'still') { ui.setStillText(null); ui.setBusy(false); }
   else if (state.still.shown && state.still.shown.techId === t.id) ui.setStillText(state.still.text);
   else ui.setStillText(null);
 }
@@ -363,8 +559,11 @@ function updateMode() {
 function selectTechnique(id, fromUser) {
   const t = byId[id];
   if (!t) return false;
+  if (t.kind === 'page') { if (fromUser) openPage(t); return false; }
   state.techId = id;
   ui.setTechnique(t, state.params[id]);
+  ui.setPairMode(t.kind === 'pair');
+  showPair(t.kind === 'pair' && state.pair.techId === id && !!state.pair.data);
   if (fromUser && t.wantsHist && !state.globals.hist) { state.globals.hist = true; ui.setGlobals(state.globals); }
   syncHash();
   updateHint();
@@ -381,8 +580,42 @@ function setParam(id, v) {
   ui.setParam(id, val);
   syncHash();
   dirty = true;
+  if (t.kind === 'pair' && def.redrawOnly) drawPairView();   // e.g. the ratio test: no recompute
   return val;
 }
+
+/** Open a kind 'page' entry (ICP). The camera is stopped first; the page links back here. */
+function openPage(t) {
+  cam.stopCamera(video);
+  const from = location.search + location.hash;
+  location.href = `${t.href}?from=${encodeURIComponent(from)}`;
+}
+
+/** A tap on the image sets a 'point' param (e.g. the region-growing seed) in 0..1 image coordinates. */
+function tapImage(clientX, clientY) {
+  const t = byId[state.techId];
+  const def = t.kind === 'still' && (t.params || []).find((d) => d.type === 'point');
+  if (!def || state.source === 'none' || !state.work.width) return false;
+  if (state.source === 'camera' && !state.frozen) freeze();
+  const r = canvas.getBoundingClientRect();
+  const sx = canvas.width / Math.max(1, r.width);
+  const vm = viewMap(state.work.width, state.work.height);
+  const x = ((clientX - r.left) * sx - vm.ox) / (vm.k * state.work.width);
+  const y = ((clientY - r.top) * sx - vm.oy) / (vm.k * state.work.height);
+  if (x < 0 || x > 1 || y < 0 || y > 1) return false;
+  setParam(def.id, { x, y });
+  return true;
+}
+
+let tap = null;
+canvas.addEventListener('pointerdown', (e) => { tap = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() }; });
+canvas.addEventListener('pointercancel', () => { tap = null; });
+canvas.addEventListener('pointerup', (e) => {
+  if (!tap || tap.id !== e.pointerId) return;
+  const ok = Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 12 && performance.now() - tap.t < 800;
+  tap = null;
+  if (ok) tapImage(e.clientX, e.clientY);
+});
 
 function setGlobal(k, v) {
   if (k === 'q') { if (!QUALITIES.includes(Number(v))) return; state.globals.q = Number(v); }
@@ -447,6 +680,7 @@ function freeze() {
 }
 
 function resume() {
+  if (!video.srcObject) { startCamera(); return; }   // stream stopped (e.g. back from another page)
   state.frozen = false;
   imageSource = null;
   srcVersion++;
@@ -475,11 +709,15 @@ function download(blob, name) {
 }
 
 function save() {
-  if (!lastOut || !g) return;
-  const img = g.read(lastOut);
-  const c = document.createElement('canvas');
-  c.width = img.width; c.height = img.height;
-  c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer), img.width, img.height), 0, 0);
+  let c;
+  if (state.pair.showing) c = pairCanvas;
+  else {
+    if (!lastOut || !g) return;
+    const img = g.read(lastOut);
+    c = document.createElement('canvas');
+    c.width = img.width; c.height = img.height;
+    c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(img.data.buffer), img.width, img.height), 0, 0);
+  }
   const name = `vision-lens-${state.techId}.png`;
   // toDataURL is synchronous, so navigator.share still runs inside the tap (needed on iOS)
   const blob = dataURLToBlob(c.toDataURL('image/png'));
@@ -509,6 +747,9 @@ function action(name) {
       if (state.source === 'camera') startCamera(state.facing === 'user' ? 'environment' : 'user');
       break;
     case 'save': save(); break;
+    case 'capA': capture('A'); break;
+    case 'capB': capture('B'); break;
+    case 'pairview': showPair(!state.pair.showing); break;
     case 'reset': {
       const t = byId[state.techId];
       state.params[t.id] = paramDefaults(t);
@@ -538,6 +779,17 @@ fileInput.addEventListener('change', async () => {
     const text = message('photo-error');
     if (state.source === 'none') ui.startMessage(text); else ui.note(text);
   }
+});
+
+// Back from icp.html through the browser's page cache: the camera was stopped before leaving.
+window.addEventListener('pageshow', (e) => {
+  if (!e.persisted) return;
+  if (state.source === 'camera' && !state.frozen && !video.srcObject) {
+    state.source = 'none';
+    ui.showStart(true);
+    updateMode();
+  }
+  dirty = true;
 });
 
 window.addEventListener('hashchange', () => {
@@ -575,10 +827,11 @@ function stats() {
 function loop(ts) {
   requestAnimationFrame(loop);
   if (document.hidden) return;
-  const live = state.source === 'camera' && !state.frozen;
+  const live = state.source === 'camera' && !state.frozen && !state.pair.showing;
   if (!live && !dirty) return;
   dirty = false;
   const ok = renderFrame();
+  if (state.pair.showing) drawPairView();
   if (live && ok) {
     if (lastT) { const f = 1000 / Math.max(1, ts - lastT); state.fps = state.fps ? state.fps * 0.9 + f * 0.1 : f; }
     lastT = ts;
@@ -626,4 +879,10 @@ window.__lens = {
     return new Promise((res) => stillWaiters.push(res));
   },
   useTestImage,
+  /** Two-photo techniques: capture 'A' or 'B' from the current source; -> boolean. */
+  capture,
+  /** Show (true) or hide (false) the matches view of a two-photo technique. */
+  showPair,
+  /** Simulate a tap at client (CSS px) coordinates on the image; -> boolean (point param set). */
+  tapImage,
 };
