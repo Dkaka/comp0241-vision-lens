@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="light">
+<meta name="description" content="COMP0241 image-processing techniques applied live to the camera.">
+<title>COMP0241 Vision Lens</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23fff'/%3E%3Cpath d='M0 0h4v4H0zM8 0h4v4H8zM4 4h4v4H4zM12 4h4v4h-4zM0 8h4v4H0zM8 8h4v4H8zM4 12h4v4H4zM12 12h4v4h-4z'/%3E%3Ccircle cx='8' cy='8' r='1.6' fill='%23e30613'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="lens.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<div id="app" data-source="none">
+  <canvas id="view" aria-label="Processed image"></canvas>
+  <canvas id="overlay" aria-hidden="true"></canvas>
+  <video id="video" playsinline muted autoplay aria-hidden="true"></video>
+
+  <div id="wipe" class="wipe" hidden>
+    <div class="wipe-line"></div>
+    <div id="wipe-handle" class="wipe-handle" role="slider" tabindex="0" aria-label="Compare position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50"><span></span></div>
+  </div>
+  <div id="wipe-labels" class="wipe-labels" hidden>
+    <span class="panel">Original</span><span class="panel">Processed</span>
+  </div>
+
+  <header class="bar panel">
+    <div class="tag">COMP0241 / Vision Lens</div>
+    <div class="now"><span id="chip" class="chip"></span><span id="title" class="title"></span></div>
+    <div id="stats" class="stats num"></div>
+  </header>
+
+  <aside id="hist" class="hist panel" hidden>
+    <canvas id="hist-canvas"></canvas>
+    <div class="hist-cap num"><span>0</span><span id="hist-lab">Grey</span><span>255</span></div>
+  </aside>
+
+  <div id="hint" class="hint panel" hidden>
+    <p>This technique works on a single still image.</p>
+    <button type="button" class="btn primary" data-action="freeze">Freeze frame</button>
+  </div>
+  <div id="busy" class="busy panel" hidden><span class="busy-bar"><span id="busy-fill"></span></span><span class="num">Working</span></div>
+  <div id="still-text" class="still-text panel num" hidden></div>
+  <div id="note" class="note panel" role="status" hidden></div>
+
+  <section id="sheet" class="sheet panel" aria-label="Controls">
+    <button type="button" id="grip" class="grip" aria-expanded="true" aria-controls="sheet-body" aria-label="Show or hide controls"><span></span></button>
+    <div class="actions">
+      <button type="button" class="btn" id="btn-freeze" data-action="freeze">Freeze</button>
+      <button type="button" class="btn" data-action="save">Save</button>
+      <button type="button" class="btn" data-action="photo">Photo</button>
+      <button type="button" class="btn" id="btn-switch" data-action="switch" disabled>Switch</button>
+      <button type="button" class="btn" data-action="reset">Reset</button>
+    </div>
+    <div id="sheet-body" class="sheet-body">
+      <nav id="lectures" class="lectures" aria-label="Lectures"></nav>
+      <div id="techs" class="techs" aria-label="Techniques"></div>
+      <div id="controls" class="controls"></div>
+      <details id="about" class="about">
+        <summary>About</summary>
+        <div id="about-body" class="about-body"></div>
+      </details>
+      <div class="sub">View</div>
+      <div id="view-opts" class="controls view-opts"></div>
+    </div>
+  </section>
+
+  <section id="start" class="start" hidden>
+    <div class="start-card panel">
+      <div class="kicker">COMP0241 / Vision Lens</div>
+      <h1>Vision <em>Lens</em></h1>
+      <p class="lede">Point the camera at a scene and pick a technique. Drag the white line to compare with the original.</p>
+      <div class="start-actions">
+        <button type="button" class="btn primary" data-action="start">Start camera</button>
+        <button type="button" class="btn" data-action="test">Test image</button>
+        <button type="button" class="btn" data-action="photo">Load photo</button>
+      </div>
+      <p id="start-msg" class="start-msg" role="alert" hidden></p>
+    </div>
+  </section>
+
+  <input type="file" id="file" accept="image/*" hidden>
+</div>
+
+<!-- Messages -->
+<template data-msg="cam-denied">Camera access was refused. Allow the camera for this site in the browser settings and tap <b>Start camera</b> again, or use the test image or a photo.</template>
+<template data-msg="cam-none">No camera was found. Use the test image or load a photo.</template>
+<template data-msg="cam-busy">The camera is in use by another app or could not start. Close the other app and try again, or use the test image or a photo.</template>
+<template data-msg="cam-insecure">The camera needs a secure (https) address. Use the test image or load a photo.</template>
+<template data-msg="cam-unsupported">This browser does not give access to the camera. Use the test image or load a photo.</template>
+<template data-msg="cam-other">The camera could not start. Use the test image or load a photo.</template>
+<template data-msg="photo-error">That file could not be opened as an image.</template>
+<template data-msg="no-webgl">This browser does not support WebGL2, which every technique here needs. Try a recent Safari, Chrome, Firefox or Edge.</template>
+<template data-msg="context-lost">The graphics context was reset. Waiting for it to come back…</template>
+<template data-msg="tech-error">This technique failed on this device. Try another one, or a lower quality.</template>
+
+<!-- Extra "About" text per technique id; shown after the technique's blurb. -->
+<template data-about="gamma">
+  <p>Cameras store roughly <i>I</i><sup>1/2.2</sup> so that dark tones get more of the 256 levels; displays apply <i>I</i><sup>2.2</sup> to undo it. Applying either again shows the effect on its own.</p>
+  <p class="cv">OpenCV: <code>cv2.LUT(img, table)</code> with <code>table[i] = 255 (i/255)<sup>γ</sup></code></p>
+</template>
+<template data-about="bayer">
+  <p>Each 2 × 2 block holds one red, two green and one blue photosite (RGGB). Enlarge the photosites to see the pattern; on the demosaiced view look for colour fringes along sharp edges and fine stripes.</p>
+  <p class="cv">OpenCV: <code>cv2.cvtColor(raw, cv2.COLOR_BayerRG2BGR)</code></p>
+</template>
+<template data-about="histogram">
+  <p>A dark image has its mass on the left, a low-contrast image a narrow hump. The red curve is the cumulative histogram.</p>
+  <p class="cv">OpenCV: <code>cv2.calcHist([img], [0], None, [256], [0, 256])</code></p>
+</template>
+<template data-about="threshold">
+  <p>A good T sits in the valley between the two humps of a bimodal histogram.</p>
+  <p class="cv">OpenCV: <code>cv2.threshold(grey, T, 255, cv2.THRESH_BINARY)</code></p>
+</template>
+<template data-about="stretch">
+  <p>Narrowing the window raises contrast inside it and clips everything outside.</p>
+  <p class="cv">OpenCV: <code>np.clip((img - a) * 255 / (b - a), 0, 255)</code></p>
+</template>
+<template data-about="equalise">
+  <p>The cumulative histogram of the result is close to a straight line. <b>Grey</b> works on the grey image; <b>Luma</b> changes brightness and keeps colour; <b>RGB</b> equalises each channel and shifts colours.</p>
+  <p class="cv">OpenCV: <code>cv2.equalizeHist(grey)</code></p>
+</template>
+<template data-about="autocontrast">
+  <p>Clipping a small percentage stops a few very dark or very bright pixels from fixing the limits.</p>
+</template>
+<template data-about="kmeans">
+  <p>The centres start at evenly spaced grey levels, so the result is the same each time. The image is reduced to at most 640 px on the long side first.</p>
+  <p class="cv">OpenCV: <code>cv2.kmeans(data, k, None, criteria, attempts, flags)</code></p>
+</template>
+<template data-about="box">
+  <p>Separable: an n × n mean equals a 1 × n mean followed by an n × 1 mean, so the cost grows with n, not n².</p>
+  <p class="cv">OpenCV: <code>cv2.blur(img, (n, n))</code></p>
+</template>
+<template data-about="gaussian">
+  <p>Compare with the box blur at a similar size: the Gaussian leaves no square artefacts around small bright spots.</p>
+  <p class="cv">OpenCV: <code>cv2.GaussianBlur(img, (0, 0), σ)</code></p>
+</template>
+<template data-about="kernel">
+  <p>The top row of the grid weighs the row above the pixel. Kernels whose weights sum to 0 (high-pass, Sobel) give signed results; <b>Auto</b> then adds 0.5 so negative values show as dark and positive as bright.</p>
+  <p class="cv">OpenCV: <code>cv2.filter2D(img, -1, K)</code></p>
+</template>
+<template data-about="subsample">
+  <p>Watch the fine stripes and the zone plate on the test image: without the blur they turn into coarse false patterns.</p>
+  <p class="cv">OpenCV: <code>cv2.pyrDown(img)</code> blurs then halves the size.</p>
+</template>
+<template data-about="gradient">
+  <p>The central difference uses [−1 0 1]/2; Sobel adds smoothing across the derivative direction with weights [1 2 1]. In the hue view, the colour gives the direction and the brightness the magnitude.</p>
+  <p class="cv">OpenCV: <code>cv2.Sobel(grey, cv2.CV_32F, 1, 0, ksize=3)</code></p>
+</template>
+<template data-about="laplacian">
+  <p>Flat areas are mid-grey; each edge shows as a bright and a dark band side by side.</p>
+  <p class="cv">OpenCV: <code>cv2.Laplacian(grey, cv2.CV_32F, ksize=1)</code></p>
+</template>
+<template data-about="dog">
+  <p>With σ2 ≈ 1.6 σ1 the difference is close to a scaled Laplacian of Gaussian.</p>
+</template>
+<template data-about="canny">
+  <p>Gradients are 3 × 3 Sobel on the smoothed 0–255 image with the L2 magnitude, so <i>low</i> and <i>high</i> are on the same scale as OpenCV. In the double-threshold stage strong pixels are white and weak ones red. Hysteresis grows strong edges into connected weak pixels, a few pixels per pass: 8 passes on live video, 64 on a still image.</p>
+  <p class="cv">OpenCV: <code>cv2.Canny(cv2.GaussianBlur(grey, (0, 0), σ), low, high, L2gradient=True)</code></p>
+</template>
+<template data-about="harris">
+  <p><i>M</i> = Σ<sub>w</sub> [<i>I<sub>x</sub></i>² <i>I<sub>x</sub>I<sub>y</sub></i>; <i>I<sub>x</sub>I<sub>y</sub></i> <i>I<sub>y</sub></i>²] with a Gaussian window of the chosen σ; gradients are Sobel / 8 on the 0–1 image. In the response view, white is <i>R</i> &gt; 0 (corner), black is <i>R</i> &lt; 0 (edge) and mid-grey is flat, on a log scale.</p>
+  <p class="cv">OpenCV: <code>cv2.cornerHarris(grey, blockSize, 3, k)</code></p>
+</template>
+<template data-about="radial">
+  <p><b>Distort</b> shows what a lens with these coefficients does to the image. <b>Undistort</b> treats the input as distorted and removes it, as calibration does. The red grid is straight in the input image.</p>
+  <p class="cv">OpenCV: <code>cv2.undistort(img, K, dist)</code> (OpenCV normalises by the focal length, not the half diagonal)</p>
+</template>
+</body>
+</html>
