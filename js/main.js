@@ -7,6 +7,7 @@ import * as cam from './camera.js';
 import { makeTestImage } from './testimage.js';
 import { createUI, message } from './ui.js';
 import { makeHelpers, makeImage } from './stillhelpers.js';
+import { initXR } from "./xr/index.js";
 
 const search = new URLSearchParams(location.search);
 const FORCE8 = search.get('fmt') === '8';
@@ -886,3 +887,14 @@ window.__lens = {
   /** Simulate a tap at client (CSS px) coordinates on the image; -> boolean (point param set). */
   tapImage,
 };
+
+// ---- AR mode (Chrome on ARCore phones; a greyed button elsewhere) ----------------------------
+try {
+  initXR({
+    state,
+    root: document.getElementById('app'),
+    buttonHost: document.querySelector('#sheet .actions'),
+    onEnter: () => { if (state.source === 'camera') cam.stopCamera(video); },   // ARCore needs the camera
+    onExit: () => { if (state.source === 'camera' && !state.frozen) startCamera(state.facing); dirty = true; },
+  });
+} catch (e) { console.error('[vision-lens xr] init failed:', e); }

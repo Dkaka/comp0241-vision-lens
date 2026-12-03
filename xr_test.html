@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>XR harness · COMP0241 Vision Lens</title>
+<link rel="stylesheet" href="lens.css">
+<style>
+  /* the harness page is not the app: let it scroll */
+  html, body { overflow: auto; position: static; height: auto; }
+  #app { height: auto; min-height: 0; background: #fff; padding: 12px; }
+  #sheet { position: static; max-height: none; border: 1px solid #000; padding: 8px; }
+  pre { font: 12px/1.4 Menlo, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<!-- Test harness for js/xr without a phone. Not linked from the app.
+     ?demo=epipolar opens the synthetic-pair viewer straight away (handled by initXR).
+     window.xrSelfTest() runs every AR GPU pass (and every live technique) on a plain WebGL2
+     context with a fake camera texture and depth buffer. -->
+<div id="app" data-source="none">
+  <section id="sheet" class="sheet panel">
+    <div class="actions">
+      <button type="button" class="btn">Freeze</button>
+      <button type="button" class="btn">Save</button>
+    </div>
+    <p>
+      <button type="button" class="btn" id="demo">Epipolar demo</button>
+      <button type="button" class="btn" id="self">GPU self-test</button>
+    </p>
+  </section>
+  <pre id="out"></pre>
+</div>
+<script type="module">
+import { initXR } from './js/xr/index.js';
+import { createXRRenderer } from './js/xr/render.js';
+import { techniques } from './js/techniques/index.js';
+import { makeTestImage } from './js/testimage.js';
+import { paramDefaults } from './js/params.js';
+
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += s + '\n'; };
+const state = { techId: techniques[0].id, params: {}, globals: { q: 720, cmp: false }, wipeX: 0.5 };
+for (const t of techniques) state.params[t.id] = paramDefaults(t);
+const xr = initXR({ state, root: document.getElementById('app') });
+window.xr = xr;
+xr.ready.then((r) => log(`initXR: supported=${r.supported} reason="${r.reason}" button="${document.querySelector('.xr-enter').textContent}" title="${document.querySelector('.xr-enter').title}"`));
+document.getElementById('demo').addEventListener('click', () => { window.demo = xr.openEpipolarDemo(); });
+
+window.xrSelfTest = function xrSelfTest() {
+  const res = { ok: true, checks: [] };
+  const ck = (name, ok, detail = '') => { res.checks.push(`${ok ? 'PASS' : 'FAIL'} ${name} ${detail}`); if (!ok) res.ok = false; };
+  const r = createXRRenderer();
+  ck('renderer', !!r);
+  const { g } = r;
+  g.beginFrame();
+  const img = makeTestImage(640, 480);
+  const cam = g.upload('fake.cam', img); // shell convention: row 0 = top
+  // camera copy, both methods, no flip -> same image; flip -> upside down
+  const ref = g.read(cam, 64, 48);
+  for (const method of ['sample', 'blit']) {
+    const w = r.cameraToWork(cam.tex, 640, 480, 320, 240, { flip: false, method });
+    const a = g.read(w, 64, 48);
+    let d = 0; for (let i = 0; i < a.data.length; i++) d = Math.max(d, Math.abs(a.data[i] - ref.data[i]));
+    ck(`cameraToWork ${method}, no flip`, d < 40, `max diff ${d}`);
+    const wf = r.cameraToWork(cam.tex, 640, 480, 320, 240, { flip: true, method });
+    const b = g.read(wf, 64, 48);
+    let df = 0; for (let y = 0; y < 48; y++) for (let x = 0; x < 64 * 4; x++) df = Math.max(df, Math.abs(b.data[y * 256 + x] - ref.data[(47 - y) * 256 + x]));
+    ck(`cameraToWork ${method}, flip`, df < 40, `max diff ${df}`);
+  }
+  const work = r.cameraToWork(cam.tex, 640, 480, 320, 240, { flip: false });
+  // depth: 8 x 6 buffer, left half 1 m, right half 3 m, top-right texel invalid
+  const dm = new Float32Array(48);
+  for (let j = 0; j < 6; j++) for (let i = 0; i < 8; i++) dm[j * 8 + i] = i < 4 ? 1 : 3;
+  dm[7] = 0;
+  const dt = r.uploadDepth(dm, 8, 6);
+  const I = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const dw = r.depthWork(dt, I, 320, 240);
+  ck('depthWork', dw && dw.width === 320 && dw.height === 240);
+  for (const [name, fn] of [
+    ['depthView', () => r.depthView(work, dw, 4)],
+    ['depthThreshold', () => r.depthThreshold(work, dw, 0.5, 2)],
+    ['depthGate', () => r.depthGate(work, work, dw, 2, true)],
+    ['edges overlay', () => r.edges(work, dw, {})],
+    ['edges split', () => r.edges(work, dw, { split: true, at: 0.3 })],
+  ]) {
+    try { const t = fn(); ck(name, t && t.width === 320, ''); } catch (e) { ck(name, false, e.message.split('\n')[0]); }
+  }
+  // depth view colours: left half (1 m of 4) vs right half (3 m) must differ; invalid top-right is grey
+  const dv = g.read(r.depthView(work, dw, 4), 8, 6);
+  const px = (i, j) => Array.from(dv.data.slice(4 * (j * 8 + i), 4 * (j * 8 + i) + 3));
+  ck('depth view: near and far colours differ', JSON.stringify(px(1, 3)) !== JSON.stringify(px(6, 3)), `${px(1, 3)} vs ${px(6, 3)}`);
+  const inv = px(7, 0);
+  ck('depth view: invalid depth is grey', Math.abs(inv[0] - inv[1]) < 3 && Math.abs(inv[1] - inv[2]) < 3, `${inv}`);
+  // composite into an ordinary target: a window over the centre shows proc, outside shows orig
+  const proc = g.pass('uniform sampler2D u_src; void main() { fragColor = vec4(1.0, 0.0, 1.0, 1.0); }', { u_src: work }, { width: 320, height: 240 });
+  const tgt = g.persistent('fake.fb', 200, 100, { format: 'rgba8' });
+  r.composite(tgt.fbo, { x: 0, y: 0, width: 200, height: 100 }, {
+    orig: work, proc, windows: [{ uv: [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]], tex: proc }], reticle: [0.1, 0.1],
+  });
+  const gl = g.gl;
+  const pix = new Uint8Array(4);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, tgt.fbo);
+  gl.readPixels(100, 50, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pix);
+  ck('composite: inside the window = processed (magenta)', pix[0] > 240 && pix[1] < 15 && pix[2] > 240, `${pix}`);
+  gl.readPixels(190, 50, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pix);
+  ck('composite: outside = original', !(pix[0] > 240 && pix[1] < 15 && pix[2] > 240), `${pix}`);
+  // wipe: left of 0.5 = orig, right = proc. View uv v=0 is the TOP, i.e. the last framebuffer row.
+  r.composite(tgt.fbo, { x: 0, y: 0, width: 200, height: 100 }, { orig: work, proc, wipe: 0.5 });
+  gl.readPixels(150, 50, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pix);
+  ck('composite: right of the wipe = processed', pix[0] > 240 && pix[1] < 15, `${pix}`);
+  // orientation: the test image's top-left tile (checkerboard) must land at the TOP-left of the framebuffer
+  r.composite(tgt.fbo, { x: 0, y: 0, width: 200, height: 100 }, { orig: work, proc: work });
+  const top = new Uint8Array(4 * 20), bottom = new Uint8Array(4 * 20);
+  gl.readPixels(5, 95, 20, 1, gl.RGBA, gl.UNSIGNED_BYTE, top);     // GL row 95 = near the top
+  gl.readPixels(5, 4, 20, 1, gl.RGBA, gl.UNSIGNED_BYTE, bottom);
+  const src = g.read(work, 200, 100);
+  const srcTop = src.data.slice(4 * (4 * 200 + 5), 4 * (4 * 200 + 25));   // texel row 4 (top)
+  let dTop = 0; for (let i = 0; i < 80; i++) dTop = Math.max(dTop, Math.abs(top[i] - srcTop[i]));
+  ck('composite: image top is at the top of the view', dTop < 60, `max diff ${dTop}`);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  // every live technique runs on this context
+  let n = 0;
+  for (const t of techniques) {
+    if (t.kind !== 'live') continue;
+    try { const o = t.run(g, work, paramDefaults(t), { still: false, frame: g.frame }); ck(`technique ${t.id}`, !!o); n++; }
+    catch (e) { ck(`technique ${t.id}`, false, e.message.split('\n')[0]); }
+  }
+  ck('live techniques ran', n > 5, `${n}`);
+  const err = gl.getError();
+  ck('no GL error', err === 0, `0x${err.toString(16)}`);
+  r.endFrame(null);
+  log(res.checks.join('\n'));
+  return res;
+};
+document.getElementById('self').addEventListener('click', () => window.xrSelfTest());
+
+// A fake immersive-ar session (desktop only): exercises js/xr/index.js end to end — session
+// setup, the per-frame path for every mode, hit test + anchors, captures and the results sheet.
+// The fake layer renders into an FBO that is copied to a visible canvas after each frame.
+window.xrMockSession = async function xrMockSession({ frames = 20, stayIn = null } = {}) {
+  const t0 = makeTestImage(640, 480);
+  const testImg = t0 instanceof ImageData || t0.getContext ? t0 : new ImageData(new Uint8ClampedArray(t0.data), t0.width, t0.height);
+  let layerGl = null, layerFb = null, layerTex = null;
+  const shown = document.createElement('canvas');
+  shown.width = 320; shown.height = 240; shown.id = 'mock-out';
+  shown.style.cssText = 'border:1px solid #000;width:320px;height:240px;display:block';
+  document.getElementById('app').append(shown);
+  class FakeLayer {
+    constructor(session, gl) {
+      layerGl = gl;
+      layerTex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, layerTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 320, 240, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      layerFb = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layerFb);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, layerTex, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.framebuffer = layerFb; this.framebufferWidth = 320; this.framebufferHeight = 240;
+    }
+    getViewport() { return { x: 0, y: 0, width: 320, height: 240 }; }
+  }
+  class FakeBinding {
+    constructor(session, gl) {
+      this.tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.tex);
+      // GL convention (row 0 = bottom), like a rendered camera texture: flip on upload
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, testImg);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST_MIPMAP_LINEAR); // as if incomplete: the sampler must override
+    }
+    getCameraImage() { return this.tex; }
+  }
+  window.XRWebGLLayer = FakeLayer;
+  window.XRWebGLBinding = FakeBinding;
+  const n = 0.05, f = 50;
+  const P = new Float32Array([0.75 * 1.2, 0, 0, 0, 0, 1.2, 0, 0, 0, 0, -(f + n) / (f - n), -1, 0, 0, -2 * f * n / (f - n), 0]);
+  const V = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 1.4, 0, 1]);
+  const view = { projectionMatrix: P, transform: { matrix: V, position: { x: 0, y: 1.4, z: 0 } }, camera: { width: 640, height: 480 } };
+  const dw = 16, dh = 12, raw = new Uint16Array(dw * dh);
+  for (let j = 0; j < dh; j++) for (let i = 0; i < dw; i++) raw[j * dw + i] = 800 + 150 * i;
+  const depthInfo = { width: dw, height: dh, data: raw.buffer, rawValueToMeters: 0.001,
+    normDepthBufferFromNormView: { matrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]) },
+    getDepthInMeters(u, v) { return raw[Math.min(dh - 1, Math.floor(v * dh)) * dw + Math.min(dw - 1, Math.floor(u * dw))] * 0.001; } };
+  const hitM = new Float32Array([1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0.1, 1.3, -1.5, 1]); // on a wall, normal towards the camera
+  const anchors = new Set();
+  const frame = {
+    getViewerPose: () => ({ views: [view] }),
+    getDepthInformation: () => depthInfo,
+    getHitTestResults: () => [{ getPose: () => ({ transform: { matrix: hitM } }),
+      createAnchor: async () => { const a = { anchorSpace: {}, delete() { anchors.delete(a); } }; anchors.add(a); return a; } }],
+    trackedAnchors: anchors,
+    getPose: () => ({ transform: { matrix: hitM } }),
+  };
+  class FakeSession extends EventTarget {
+    constructor() { super(); this.enabledFeatures = ['camera-access', 'dom-overlay', 'depth-sensing', 'hit-test', 'anchors', 'local', 'viewer'];
+      this.domOverlayState = { type: 'screen' }; this.depthUsage = 'cpu-optimized'; this.depthDataFormat = 'luminance-alpha'; this.renderState = {}; this.ended = false; }
+    updateRenderState(s) { Object.assign(this.renderState, s); }
+    async requestReferenceSpace(t) { return { type: t }; }
+    async requestHitTestSource() { return { cancel() {} }; }
+    requestAnimationFrame(cb) { if (!this.ended) requestAnimationFrame((t) => { if (!this.ended) { cb(t, frame); afterFrame(); } }); return 1; }
+    async end() { this.ended = true; this.dispatchEvent(new Event('end')); }
+  }
+  let session = null;
+  function afterFrame() {
+    const gl = layerGl;
+    const px = new Uint8Array(320 * 240 * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layerFb);
+    gl.readPixels(0, 0, 320, 240, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    const flipped = new Uint8ClampedArray(px.length);
+    for (let y = 0; y < 240; y++) flipped.set(px.subarray((239 - y) * 1280, (240 - y) * 1280), y * 1280);
+    shown.getContext('2d').putImageData(new ImageData(flipped, 320, 240), 0, 0);
+  }
+  Object.defineProperty(navigator, 'xr', { configurable: true, value: {
+    isSessionSupported: async () => true,
+    requestSession: async (mode, opts) => { window.lastSessionOptions = opts; session = new FakeSession(); return session; },
+  } });
+  const wait = (k) => new Promise((r) => { let c = 0; const step = () => (++c >= k ? r() : requestAnimationFrame(step)); requestAnimationFrame(step); });
+  await xr.enter();
+  const results = {};
+  if (stayIn) {
+    xr.settings.mode = stayIn;
+    if (stayIn === 'windows') session.dispatchEvent(new Event('select'));
+    await wait(5);
+    return { report: xr.report(), session };
+  }
+  for (const mode of ['filter', 'depth', 'threshold', 'gated', 'edges', 'windows']) {
+    xr.settings.mode = mode;
+    if (mode === 'windows') { session.dispatchEvent(new Event('select')); }
+    await wait(frames / 4 | 0 || 2);
+    results[mode] = { errors: Object.fromEntries(xr.debug.errors), work: xr.debug.work };
+  }
+  document.querySelector('.xr-panel .btn').click();               // Capture A
+  await wait(3);
+  V[12] = 0.2;                                                     // move 20 cm right
+  [...document.querySelectorAll('.xr-panel .btn')][1].click();    // Capture B
+  await wait(3);
+  const rep = xr.report();
+  await xr.exit();
+  await wait(2);
+  return { results, report: rep, captures: { A: !!xr.captures.A, B: !!xr.captures.B }, resultsOpen: !!document.querySelector('.xr-results'), options: window.lastSessionOptions && Object.keys(window.lastSessionOptions) };
+};
+</script>
+</body>
+</html>
