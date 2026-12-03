@@ -81,9 +81,26 @@ the next frame (the anchors spec rejects outside an active frame). Corners are b
 anchor's local frame (`makeWindowAxes`: on the surface, using the hit pose's Y axis as the normal,
 or upright facing the camera), mapped by the anchor pose each frame (the fixed hit pose if
 anchors are missing), projected with the view's projection and inverse view matrices, and passed
-to the composite shader, which shows the processed image inside each convex quad (accent outline)
-and the raw camera elsewhere. Up to 4 windows; each keeps the technique and params it was pinned
-with.
+to the composite shader, which shows the processed image inside each convex quad and the raw
+camera elsewhere. Up to 4 windows.
+
+Lens windows is the default AR mode (first in the selector); if the session has no hit-test
+source it starts in Filter instead and says why (toast, Filter hint, `modeFallback` in the
+report). At most one window is *selected* (accent outline ~3 CSS px; others thin white). The
+selected window is live-bound to the shell: every frame it renders with `state.techId` and
+`state.params[techId]`, so chips and sliders change it directly. The others render their own
+snapshot. Pinning selects the new window (it starts with the current technique). A `select`
+first tries to pick a window: the tap ray is `frame.getPose(inputSource.targetRaySpace,
+refSpace)` (screen taps are transient 'screen' sources; `event.frame` is only valid inside the
+handler), turned into origin + −Z direction (`rayFromPose`) and intersected with each window's
+plane and rectangle (`rayWindowHit`, `pickWindow`, nearest wins). A hit snapshots the old
+selection, then loads the tapped window into the shell with `__lens.setTechnique` / `setParam`.
+A miss, or no ray pose, pins a new window at the reticle (the hit test is the viewer's centre,
+not the tap point). Previous / Next cycle the selection without tapping; Remove selected and
+the width slider act on the selected window (width is stored per window). Still/pair
+techniques leave the selected window unprocessed, with a note. Debug shows per-window technique
+ids, the selected index and the last tap's outcome (`window 2`, `missed windows → pin`,
+`no ray pose → pin`).
 
 **DOM overlay.** The root is `#app`; the UA forces it transparent, fixed and full-screen. While
 the session runs `#app.xr-active` hides the shell canvas, start screen, histogram and the shell's

@@ -158,6 +158,8 @@ uniform sampler2D u_w3;
 uniform float u_wipe;     // view u of the compare line, or -1
 uniform int u_nq;         // number of lens windows (0..4); > 0 replaces the proc/wipe logic
 uniform vec2 u_q[16];     // window corners (view UV), 4 per window, TL TR BR BL
+uniform int u_sel;        // index of the selected window (accent outline), or -1
+uniform vec2 u_lw;        // outline half-widths in framebuffer px: x = other windows (white), y = selected (accent)
 uniform vec3 u_ret;       // reticle (view UV, valid)
 uniform float u_alpha;    // output alpha (1 with a camera image, < 1 for overlay-only)
 uniform vec2 u_outSize;
@@ -186,6 +188,7 @@ void main() {
   float a = u_alpha;
   if (u_nq > 0) {
     c = orig;
+    float eSel = 1e9;
     for (int k = 0; k < 4; k++) {
       if (k >= u_nq) break;
       float e;
@@ -194,8 +197,11 @@ void main() {
         c = k == 0 ? texture(u_w0, uv).rgb : k == 1 ? texture(u_w1, uv).rgb : k == 2 ? texture(u_w2, uv).rgb : texture(u_w3, uv).rgb;
         a = 1.0;
       }
-      if (e < 2.5) { c = ACCENT; a = 1.0; }
+      if (k == u_sel) eSel = e;
+      else if (e < u_lw.x) { c = vec3(1.0); a = 1.0; }
     }
+    // the selected window's outline is drawn last, so it stays on top of overlapping windows
+    if (eSel < u_lw.y) { c = ACCENT; a = 1.0; }
   } else {
     c = uv.x < u_wipe ? orig : texture(u_proc, uv).rgb;
     if (u_wipe >= 0.0 && abs(uv.x - u_wipe) * u_outSize.x < 1.5) c = vec3(1.0);
@@ -300,7 +306,8 @@ export function createXRRenderer({ forceRGBA8 = false } = {}) {
 
   /**
    * Final pass into the XR layer framebuffer at the view's viewport.
-   * opts: { orig, proc, wipe (view u or -1), windows: [{uv: [[u,v] x4], tex}], reticle: [u, v] | null, alpha }
+   * opts: { orig, proc, wipe (view u or -1), windows: [{uv: [[u,v] x4], tex, selected}], reticle: [u, v] | null, alpha,
+   *         outline: [other, selected] half-widths in framebuffer px (default [0.75, 2]) }
    */
   r.composite = (fb, vp, opts) => {
     const q = new Float32Array(32);
@@ -311,6 +318,7 @@ export function createXRRenderer({ forceRGBA8 = false } = {}) {
       u_orig: opts.orig || b, u_proc: opts.proc || opts.orig || b,
       u_w0: wins[0] ? wins[0].tex : b, u_w1: wins[1] ? wins[1].tex : b, u_w2: wins[2] ? wins[2].tex : b, u_w3: wins[3] ? wins[3].tex : b,
       u_wipe: opts.wipe == null ? -1 : opts.wipe, u_nq: wins.length, u_q: q,
+      u_sel: wins.findIndex((w) => w.selected), u_lw: opts.outline || [0.75, 2],
       u_ret: opts.reticle ? [opts.reticle[0], opts.reticle[1], 1] : [0, 0, 0],
       u_alpha: opts.alpha == null ? 1 : opts.alpha,
     };

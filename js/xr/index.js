@@ -20,7 +20,7 @@
 
 import { createXRRenderer } from './render.js';
 import { byId as registry } from '../techniques/index.js';
-import { fitLongSide, decodeDepth, copyRawDepth, depthAtViewUV, makeWindowAxes, windowCorners, projectCorners, projectToView } from './xrmath.js';
+import { fitLongSide, decodeDepth, copyRawDepth, depthAtViewUV, makeWindowAxes, windowCorners, projectCorners, projectToView, rayFromPose, pickWindow } from './xrmath.js';
 import { openResults, ensureStylesheet } from './results.js';
 import { makeSyntheticPair } from './synthetic.js';
 
@@ -29,13 +29,14 @@ const MAX_WINDOWS = 4;
 const CAPTURE_MAX = 480;
 
 const MODES = [
+  { value: 'windows', label: 'Lens windows', depth: false },
   { value: 'filter', label: 'Filter', depth: false },
   { value: 'depth', label: 'Depth', depth: true },
   { value: 'threshold', label: 'Depth threshold', depth: true },
   { value: 'gated', label: 'Depth-gated filter', depth: true },
   { value: 'edges', label: 'Intensity vs depth edges', depth: true },
-  { value: 'windows', label: 'Lens windows', depth: false },
 ];
+const DEFAULT_MODE = 'windows';   // needs hit test; falls back to 'filter' without it
 
 function el(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
@@ -54,7 +55,9 @@ function slider(label, { min, max, step, value, unit = 'm', dec = 2 }, onInput) 
   const show = () => { out.textContent = `${Number(input.value).toFixed(dec)} ${unit}`; };
   input.addEventListener('input', () => { show(); onInput(Number(input.value)); });
   show();
-  return el('label', { class: 'xr-slider' }, el('span', { class: 'xr-lab', text: label }), out, input);
+  const lab = el('label', { class: 'xr-slider' }, el('span', { class: 'xr-lab', text: label }), out, input);
+  lab.setValue = (v) => { input.value = v; show(); };
+  return lab;
 }
 
 function seg(options, value, onChange) {
@@ -82,7 +85,7 @@ export function initXR(api = {}) {
 
   // ---------------------------------------------------------------- settings and debug data
   const S = {
-    mode: 'filter', depthMax: 4, near: 0.3, far: 1.2, gateDist: 1.0, gateNearer: true,
+    mode: DEFAULT_MODE, depthMax: 4, near: 0.3, far: 1.2, gateDist: 1.0, gateNearer: true,
     edgeSplit: false, gainI: 1.5, gainD: 4, winW: 0.4, orient: 'surface',
     camFlip: true, camMethod: 'sample', depthFlipIn: false, depthFlipOut: false, debug: false,
   };
@@ -91,7 +94,9 @@ export function initXR(api = {}) {
     binding: false, camera: null, cameraTex: null, viewport: null, fb: null, views: 0, work: null, float: null,
     depthUsage: null, depthFormat: null, depth: null, depthCheck: null, hitSource: false, hit: false,
     anchors: 0, fps: 0, frames: 0, noPose: 0, errors: new Map(), ua: navigator.userAgent,
+    modeFallback: '', lastTap: null, taps: 0,
   };
+  let userMode = null;   // the mode last picked in the AR panel; null = default
   function recordError(kind, e) {
     const msg = String((e && (e.message || e.name)) || e);
     const r = D.errors.get(kind);
@@ -149,7 +154,7 @@ export function initXR(api = {}) {
   // ---------------------------------------------------------------- session
   let session = null, renderer = null, layer = null, binding = null, refSpace = null, viewerSpace = null;
   let hitSource = null, lastHit = null, pinRequested = false, captureReq = null;
-  let windows = [], caps = { A: null, B: null }, panel = null, ovCanvas = null, lastT = 0;
+  let windows = [], selected = null, caps = { A: null, B: null }, panel = null, ovCanvas = null, lastT = 0;
   let has = () => null;
 
   function sessionOptions(set) {
@@ -218,6 +223,14 @@ export function initXR(api = {}) {
       hitSource = await session.requestHitTestSource({ space: viewerSpace }).catch((e) => { recordError('hit-test source', e); return null; });
     }
     D.hitSource = !!hitSource;
+    // Lens windows (the default) need hit test; without it start in the full-screen filter
+    S.mode = userMode || DEFAULT_MODE;
+    D.modeFallback = '';
+    if (S.mode === 'windows' && !hitSource) {
+      S.mode = 'filter';
+      D.modeFallback = 'Lens windows need hit test, which this session did not grant, so AR started in Filter mode.';
+      note(D.modeFallback, 6000);
+    }
     // these throw InvalidStateError when depth sensing is not enabled
     const quiet = (fn) => { try { return fn(); } catch { return null; } };
     D.depthUsage = has('depth-sensing') === false ? null : quiet(() => session.depthUsage) || null;
@@ -238,7 +251,7 @@ export function initXR(api = {}) {
     const A = caps.A, B = caps.B;
     if (hitSource) guard('hit-test cancel', () => hitSource.cancel());
     for (const w of windows) if (w.anchor) guard('anchor delete', () => w.anchor.delete());
-    windows = []; hitSource = null; lastHit = null; layer = null; binding = null;
+    windows = []; selected = null; hitSource = null; lastHit = null; layer = null; binding = null;
     session = null;
     root.removeEventListener('beforexrselect', onBeforeSelect);
     root.classList.remove('xr-active');
@@ -255,7 +268,33 @@ export function initXR(api = {}) {
     const t = e.target;
     if (t && t.closest && t.closest('button, input, select, label, a, .panel, .xr-panel, .wipe-handle')) e.preventDefault();
   }
-  function onSelect() { if (S.mode === 'windows') pinRequested = true; }
+  // A tap on the image: inside an existing window selects it, anywhere else pins a new window
+  // at the reticle. The tap ray comes from the select event's input source (screen taps are
+  // transient 'screen' sources); event.frame is only valid inside this handler.
+  function onSelect(e) {
+    if (S.mode !== 'windows') return;
+    D.taps++;
+    let ray = null, how = '';
+    if (windows.length) {
+      const src = e && e.inputSource;
+      if (!e || !e.frame || !src || !src.targetRaySpace) how = 'no input source';
+      else {
+        const p = guard('tap ray', () => e.frame.getPose(src.targetRaySpace, refSpace));
+        if (p && p.transform) ray = rayFromPose(p.transform.matrix);
+        else how = 'no ray pose';
+      }
+    }
+    const k = ray ? pickWindow(ray.origin, ray.dir, windows.map((w) => ({ pose: w.pose, axes: w.axes, w: w.width, h: w.width * 0.75 }))) : -1;
+    const mode = e && e.inputSource ? e.inputSource.targetRayMode : '–';
+    if (k >= 0) {
+      D.lastTap = `#${D.taps} ${mode}: window ${k + 1}`;
+      selectWindow(windows[k]);
+    } else {
+      D.lastTap = `#${D.taps} ${mode}: ${!windows.length ? 'no windows yet' : ray ? 'missed windows' : how} → pin`;
+      pinRequested = true;
+    }
+    if (S.debug) refreshDebug(true);
+  }
 
   // ---------------------------------------------------------------- per frame
   function currentTech() {
@@ -378,13 +417,17 @@ export function initXR(api = {}) {
         wins = [];
         const cache = new Map();
         for (const w of windows) {
-          const corners = windowCorners(w.pose, w.axes, S.winW, S.winW * 0.75);
+          const corners = windowCorners(w.pose, w.axes, w.width, w.width * 0.75);
           const uv = projectCorners(view.projectionMatrix, view.transform.matrix, corners);
           if (!uv) continue;
-          const key = w.techId + JSON.stringify(w.params);
-          if (!cache.has(key)) cache.set(key, runTech(byId[w.techId], w.params, work, g));
-          wins.push({ uv, tex: cache.get(key) });
+          // the selected window is live-bound to the shell's picker and sliders
+          const { id, params } = winTech(w);
+          const key = id + JSON.stringify(params);
+          if (!cache.has(key)) cache.set(key, runTech(byId[id], params, work, g));
+          wins.push({ uv, tex: cache.get(key), selected: w === selected });
         }
+        stillNote = !!selected && !live;
+        updateSelReadout();
         if (lastHit) {
           const r = projectToView(view.projectionMatrix, view.transform.matrix, [lastHit.matrix[12], lastHit.matrix[13], lastHit.matrix[14]]);
           if (!r.behind) reticle = r.uv;
@@ -394,7 +437,10 @@ export function initXR(api = {}) {
       }
       default: break;
     }
-    renderer.composite(fb, vp, { orig: work, proc, wipe, windows: wins, reticle, alpha });
+    // outlines: about 3 CSS px for the selected window, 1 CSS px for the others
+    const cssW = (root && root.clientWidth) || (typeof window !== 'undefined' ? window.innerWidth : 0) || vp.width;
+    const k = Math.max(0.5, vp.width / cssW);
+    renderer.composite(fb, vp, { orig: work, proc, wipe, windows: wins, reticle, alpha, outline: [Math.max(0.75, 0.5 * k), 1.5 * k] });
 
     // capture
     if (captureReq) {
@@ -447,22 +493,88 @@ export function initXR(api = {}) {
   }
 
   // ---------------------------------------------------------------- lens windows
+  const clone = (o) => JSON.parse(JSON.stringify(o || {}));
+
+  /** Technique id + params a window renders with: the shell's live ones if selected, else its snapshot. */
+  function winTech(w) {
+    if (w === selected) { const { t, p } = currentTech(); return { id: t ? t.id : null, params: p }; }
+    return { id: w.techId, params: w.params };
+  }
+
+  /** Copy the shell's current technique and params into a window. */
+  function snapshot(w) {
+    if (!w) return;
+    const { t, p } = currentTech();
+    w.techId = t ? t.id : null;
+    w.params = clone(p);
+  }
+
+  /** Load a window's technique and params into the shell picker and sliders. */
+  function loadIntoShell(w) {
+    if (!w || !w.techId || !state) return;
+    const L = typeof window !== 'undefined' ? window.__lens : null;
+    if (L && L.setTechnique && L.setParam) {
+      if (state.techId !== w.techId) guard('setTechnique', () => L.setTechnique(w.techId));
+      if (state.techId !== w.techId) { recordError('select window', new Error(`shell refused technique ${w.techId}`)); return; }
+      for (const [k, v] of Object.entries(w.params || {})) guard('setParam', () => L.setParam(k, clone({ v }).v));
+    } else {
+      // no shell API (test harness without __lens): write the state directly
+      state.techId = w.techId;
+      if (state.params) state.params[w.techId] = clone(w.params);
+    }
+  }
+
+  /** Make w the selected window (null = none). The old selection keeps what it shows now. */
+  function selectWindow(w, { load = true } = {}) {
+    if (w === selected) { updateWindowUI(); return; }
+    if (selected && windows.includes(selected)) snapshot(selected);
+    selected = w || null;
+    if (selected && load) loadIntoShell(selected);
+    if (selected) S.winW = selected.width;
+    updateWindowUI();
+  }
+
+  function cycleSelection(step) {
+    if (!windows.length) return;
+    const i = windows.indexOf(selected);
+    const j = i < 0 ? (step > 0 ? 0 : windows.length - 1) : (i + step + windows.length) % windows.length;
+    selectWindow(windows[j]);
+  }
+
+  function removeWindow(w) {
+    const i = windows.indexOf(w);
+    if (i < 0) return;
+    if (w.anchor) guard('anchor delete', () => w.anchor.delete());
+    windows.splice(i, 1);
+    if (w === selected) {
+      selected = null;   // already removed: nothing to snapshot
+      const next = windows[Math.min(i, windows.length - 1)] || null;
+      if (next) selectWindow(next); else updateWindowUI();
+    } else updateWindowUI();
+  }
+
   function pin(view) {
     if (!lastHit) { note('Point at a surface until the white ring appears, then tap.'); return; }
-    if (windows.length >= MAX_WINDOWS) { const old = windows.shift(); if (old.anchor) guard('anchor delete', () => old.anchor.delete()); }
+    if (windows.length >= MAX_WINDOWS) {
+      const old = windows.shift();
+      if (old.anchor) guard('anchor delete', () => old.anchor.delete());
+      if (old === selected) selected = null;
+    }
+    // the new window starts with the shell's current technique (what the selected window showed)
     const { t, p } = currentTech();
     const camPos = [view.transform.position.x, view.transform.position.y, view.transform.position.z];
     const w = {
-      techId: t ? t.id : null, params: JSON.parse(JSON.stringify(p || {})),
+      techId: t ? t.id : null, params: clone(p), width: S.winW,
       axes: makeWindowAxes(lastHit.matrix, camPos, S.orient), pose: lastHit.matrix.slice(), anchor: null,
     };
     windows.push(w);
+    selectWindow(w, { load: false });
     if (has('anchors') !== false && lastHit.result && lastHit.result.createAnchor) {
       lastHit.result.createAnchor().then((a) => {
         if (windows.includes(w)) w.anchor = a; else guard('anchor delete', () => a.delete());
       }).catch((e) => recordError('createAnchor', e));
     }
-    updateWindowCount();
+    updateWindowUI();
   }
 
   function updateAnchors(frame) {
@@ -480,7 +592,8 @@ export function initXR(api = {}) {
   function clearWindows() {
     for (const w of windows) if (w.anchor) guard('anchor delete', () => w.anchor.delete());
     windows = [];
-    updateWindowCount();
+    selected = null;
+    updateWindowUI();
   }
 
   // ---------------------------------------------------------------- 2-D overlay of the technique
@@ -504,7 +617,7 @@ export function initXR(api = {}) {
   }
 
   // ---------------------------------------------------------------- AR panel (inside the DOM overlay)
-  let modeBox, noteLine, capA, capB, winCount, dbgPre, dbgBox, modeSeg;
+  let modeBox, noteLine, capA, capB, winCount, selLine, widthSlider, winBtns, dbgPre, dbgBox, modeSeg;
 
   function buildPanel() {
     ovCanvas = el('canvas', { class: 'xr-ov', 'aria-hidden': 'true' });
@@ -512,7 +625,7 @@ export function initXR(api = {}) {
     const modeSel = el('select', { 'aria-label': 'AR mode' });
     for (const m of MODES) modeSel.append(el('option', { value: m.value, text: m.label }));
     modeSel.value = S.mode;
-    modeSel.addEventListener('change', () => { S.mode = modeSel.value; buildModeControls(); });
+    modeSel.addEventListener('change', () => { S.mode = userMode = modeSel.value; buildModeControls(); });
     modeSeg = modeSel;
     const collapse = el('button', { type: 'button', class: 'xr-mini', 'aria-expanded': 'true', text: '–' });
     const head = el('div', { class: 'xr-head' }, el('span', { class: 'xr-tag', text: 'AR' }), modeSel, collapse);
@@ -572,6 +685,7 @@ export function initXR(api = {}) {
     switch (S.mode) {
       case 'filter':
         add(el('p', { class: 'xr-hint', text: 'The technique picked below runs on the camera image. Compare (View) shows the original on the left.' }));
+        if (D.modeFallback) add(el('p', { class: 'xr-hint', text: D.modeFallback }));
         break;
       case 'depth': {
         const legend = el('div', { class: 'xr-legend' });
@@ -597,26 +711,55 @@ export function initXR(api = {}) {
           slider('depth gain', { min: 0.2, max: 20, step: 0.2, value: S.gainD, unit: '×', dec: 1 }, (v) => { S.gainD = v; }),
           el('p', { class: 'xr-hint', text: 'White: Sobel magnitude of the grey image. Red: Sobel magnitude of depth, divided by depth. Split: intensity left, depth right (at the compare line if on).' }));
         break;
-      case 'windows':
+      case 'windows': {
         winCount = el('span', { class: 'xr-lab num' });
-        {
-          const pinB = el('button', { type: 'button', class: 'btn', text: 'Pin here' });
-          pinB.addEventListener('click', () => { pinRequested = true; });
-          const clr = el('button', { type: 'button', class: 'btn', text: 'Clear windows' });
-          clr.addEventListener('click', clearWindows);
-          add(slider('window width', { min: 0.1, max: 1.5, step: 0.05, value: S.winW }, (v) => { S.winW = v; }),
-            seg([{ value: 'surface', label: 'on the surface' }, { value: 'camera', label: 'facing me' }], S.orient, (v) => { S.orient = v; }),
-            el('div', { class: 'xr-row' }, pinB, clr, winCount),
-            el('p', { class: 'xr-hint', text: 'Aim at a surface until the ring appears, then tap the image or Pin here. Each window keeps the technique and settings it was pinned with (up to 4).' }));
-        }
-        updateWindowCount();
+        selLine = el('p', { class: 'xr-lab num xr-sel' });
+        const b = (text, fn) => { const x = el('button', { type: 'button', class: 'btn', text }); x.addEventListener('click', fn); return x; };
+        const pinB = b('Pin here', () => { pinRequested = true; });
+        const prevB = b('Previous', () => cycleSelection(-1));
+        const nextB = b('Next', () => cycleSelection(1));
+        const remB = b('Remove selected', () => removeWindow(selected));
+        const clr = b('Clear windows', clearWindows);
+        winBtns = { prevB, nextB, remB, clr };
+        widthSlider = slider('window width', { min: 0.1, max: 1.5, step: 0.05, value: S.winW }, (v) => {
+          S.winW = v;
+          if (selected) selected.width = v;
+        });
+        add(el('p', { class: 'xr-hint', text: 'Tap a surface to pin a window. Tap a window to select it; the picker and sliders then change that window.' }),
+          el('div', { class: 'xr-row' }, pinB, prevB, nextB, winCount),
+          selLine,
+          el('div', { class: 'xr-row' }, remB, clr),
+          widthSlider,
+          seg([{ value: 'surface', label: 'on the surface' }, { value: 'camera', label: 'facing me' }], S.orient, (v) => { S.orient = v; }));
+        updateWindowUI();
         break;
+      }
       default: break;
     }
   }
 
-  function updateWindowCount() {
-    if (winCount) winCount.textContent = `${windows.length} / ${MAX_WINDOWS}${has('anchors') === false ? ' (no anchors: fixed)' : ''}`;
+  const techTitle = (id) => (id && byId[id] ? byId[id].title : 'none');
+  let selKey = '';
+  /** Window count, selection readout, button states and the width slider. */
+  function updateWindowUI() {
+    if (winCount) winCount.textContent = `${windows.length} / ${MAX_WINDOWS} windows${has('anchors') === false ? ' (no anchors: fixed)' : ''}`;
+    if (winBtns) {
+      winBtns.prevB.disabled = winBtns.nextB.disabled = !windows.length || (windows.length === 1 && !!selected);
+      winBtns.remB.disabled = !selected;
+      winBtns.clr.disabled = !windows.length;
+    }
+    if (widthSlider && selected) widthSlider.setValue(selected.width);
+    selKey = '';
+    updateSelReadout();
+  }
+  /** "selected: 2 of 3 · Canny"; cheap enough to call every frame (only touches the DOM on change). */
+  function updateSelReadout() {
+    if (!selLine) return;
+    const i = windows.indexOf(selected);
+    const s = !windows.length ? 'No windows yet.'
+      : i < 0 ? `selected: none of ${windows.length} · tap a window or use Previous / Next`
+      : `selected: ${i + 1} of ${windows.length} · ${techTitle(winTech(selected).id)}`;
+    if (s !== selKey) { selKey = s; selLine.textContent = s; }
   }
   function updateCaptureButtons() {
     if (!capA) return;
@@ -630,6 +773,7 @@ export function initXR(api = {}) {
     let s = '';
     if (!camOK && (S.mode === 'filter' || S.mode === 'gated' || S.mode === 'windows')) s = 'No camera image (camera-access not granted): filters cannot run. Depth modes still work.';
     else if (needDepth) s = has('depth-sensing') === false ? 'Depth sensing was not granted on this phone.' : D.depthUsage === 'gpu-optimized' ? 'Only GPU depth was granted; this page reads CPU depth.' : 'Waiting for depth… move the phone slowly.';
+    else if (stillTech && S.mode === 'windows') s = `“${stillTech.title}” works on a single still image, so the selected window shows the plain camera image. Pick a live technique for it.`;
     else if (stillTech) s = `“${stillTech.title}” works on a single still image, so it is not run live in AR. Pick a live technique, or use Capture A/B.`;
     if (s !== lastNote) { lastNote = s; noteLine.textContent = s; noteLine.hidden = !s; }
   }
@@ -643,6 +787,8 @@ export function initXR(api = {}) {
       viewport: D.viewport, framebuffer: D.fb, views: D.views, work: D.work, floatTargets: D.float,
       depth: { usage: D.depthUsage, format: D.depthFormat, ...(D.depth || {}), check: D.depthCheck, flipIn: S.depthFlipIn, flipOut: S.depthFlipOut },
       hitTest: { source: D.hitSource, hit: D.hit }, anchorsTracked: D.anchors, windows: windows.length,
+      selected: windows.indexOf(selected), windowTechs: windows.map((w) => winTech(w).id),
+      windowWidths: windows.map((w) => w.width), lastTap: D.lastTap, modeFallback: D.modeFallback || undefined,
       fps: +D.fps.toFixed(1), frames: D.frames, framesWithoutPose: D.noPose, mode: S.mode,
       technique: state ? state.techId : null,
       errors: Object.fromEntries([...D.errors].map(([k, v]) => [k, `${v.message} (×${v.count})`])),
@@ -662,6 +808,8 @@ export function initXR(api = {}) {
       `M         ${r.depth.M || '–'}`,
       ...(r.depth.check || []).map((s) => `  ${s}`),
       `hit test  source ${r.hitTest.source ? 'yes' : 'no'}   hit ${r.hitTest.hit ? 'yes' : 'no'}   anchors ${r.anchorsTracked}   windows ${r.windows}`,
+      `windows   ${r.windowTechs.length ? r.windowTechs.map((id, i) => `${i + 1}${i === r.selected ? '*' : ''} ${id || '–'}`).join('  ') : '–'}   (* = selected, live)`,
+      `last tap  ${r.lastTap || '–'}`,
       'errors' + (Object.keys(r.errors).length ? '' : '    none'),
       ...Object.entries(r.errors).map(([k, v]) => `  ${k}: ${v}`),
     ];

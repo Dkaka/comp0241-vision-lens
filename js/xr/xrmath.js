@@ -131,6 +131,54 @@ export function projectCorners(P, viewMatrix, corners) {
   return out;
 }
 
+/**
+ * A ray from a pose matrix (column-major 4x4, e.g. XRPose.transform.matrix of an input source's
+ * targetRaySpace): origin = translation, direction = the pose's -Z axis (the WebXR target-ray
+ * convention). Returns { origin, dir } with dir normalised.
+ */
+export function rayFromPose(M) {
+  const A = Array.from(M);
+  return { origin: [A[12], A[13], A[14]], dir: norm(xformDir(A, [0, 0, -1])) };
+}
+
+/**
+ * Intersect a ray with a lens window (same arguments as windowCorners: anchor pose, local axes
+ * { ex, ey }, size w x h metres, centred on the anchor origin).
+ * Returns { hit, t, x, y, reason }:
+ *   hit     true when the ray meets the plane in front of its origin and inside the rectangle
+ *   t       distance along dir (dir is normalised by the caller or not: t is in units of |dir|)
+ *   x, y    hit point in window coordinates (metres along ex and ey from the centre)
+ *   reason  'parallel' (ray in or parallel to the plane), 'behind' (plane behind the origin),
+ *           'outside' (plane hit outside the rectangle) or '' for a hit.
+ */
+export function rayWindowHit(origin, dir, anchorPose, axes, w, h) {
+  const A = Array.from(anchorPose);
+  const c = [A[12], A[13], A[14]];
+  const ex = norm(xformDir(A, axes.ex)), ey = norm(xformDir(A, axes.ey));
+  const n = cross(ex, ey);
+  const denom = dot(dir, n);
+  if (Math.abs(denom) < 1e-9 * Math.max(1, Math.hypot(dir[0], dir[1], dir[2]))) return { hit: false, t: Infinity, x: 0, y: 0, reason: 'parallel' };
+  const t = dot(sub(c, origin), n) / denom;
+  if (!(t > 1e-6)) return { hit: false, t, x: 0, y: 0, reason: 'behind' };
+  const d = sub(add(origin, scale(dir, t)), c);
+  const x = dot(d, ex), y = dot(d, ey);
+  const inside = Math.abs(x) <= w / 2 && Math.abs(y) <= h / 2;
+  return { hit: inside, t, x, y, reason: inside ? '' : 'outside' };
+}
+
+/**
+ * Index of the nearest window hit by the ray, or -1.
+ * rects: [{ pose, axes, w, h }] (pose = the window's current anchor pose).
+ */
+export function pickWindow(origin, dir, rects) {
+  let best = -1, bestT = Infinity;
+  rects.forEach((r, i) => {
+    const h = rayWindowHit(origin, dir, r.pose, r.axes, r.w, r.h);
+    if (h.hit && h.t < bestT) { best = i; bestT = h.t; }
+  });
+  return best;
+}
+
 /** Point-in-convex-quad (either winding). Same test as the composite shader. */
 export function pointInQuad(p, q) {
   let pos = 0, neg = 0;

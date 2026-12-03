@@ -28,6 +28,9 @@
       <button type="button" class="btn" id="demo">Epipolar demo</button>
       <button type="button" class="btn" id="self">GPU self-test</button>
     </p>
+    <!-- stand-in for the shell's technique chips and sliders (window.__lens below) -->
+    <p><label>shell technique <select id="pick"></select></label></p>
+    <pre id="shell"></pre>
   </section>
   <pre id="out"></pre>
 </div>
@@ -42,6 +45,18 @@ const out = document.getElementById('out');
 const log = (s) => { out.textContent += s + '\n'; };
 const state = { techId: techniques[0].id, params: {}, globals: { q: 720, cmp: false }, wipeX: 0.5 };
 for (const t of techniques) state.params[t.id] = paramDefaults(t);
+// A minimal window.__lens like js/main.js exposes: setTechnique / setParam update the state and
+// the stand-in picker, so AR lens-window selection can be checked without the full shell.
+const pick = document.getElementById('pick'), shellOut = document.getElementById('shell');
+for (const t of techniques) if (t.kind !== 'page') pick.append(new Option(`${t.title} (${t.kind})`, t.id));
+const showShell = () => { pick.value = state.techId; shellOut.textContent = `techId ${state.techId}\nparams ${JSON.stringify(state.params[state.techId])}`; };
+pick.addEventListener('change', () => { state.techId = pick.value; showShell(); });
+window.__lens = {
+  state,
+  setTechnique(id) { const t = techniques.find((x) => x.id === id); if (!t || t.kind === 'page') return false; state.techId = id; showShell(); return true; },
+  setParam(id, v) { const t = techniques.find((x) => x.id === state.techId); const d = (t.params || []).find((x) => x.id === id); if (!d) return undefined; state.params[t.id][id] = v; showShell(); return v; },
+};
+showShell();
 const xr = initXR({ state, root: document.getElementById('app') });
 window.xr = xr;
 xr.ready.then((r) => log(`initXR: supported=${r.supported} reason="${r.reason}" button="${document.querySelector('.xr-enter').textContent}" title="${document.querySelector('.xr-enter').title}"`));
@@ -185,13 +200,30 @@ window.xrMockSession = async function xrMockSession({ frames = 20, stayIn = null
     getDepthInMeters(u, v) { return raw[Math.min(dh - 1, Math.floor(v * dh)) * dw + Math.min(dw - 1, Math.floor(u * dw))] * 0.001; } };
   const hitM = new Float32Array([1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0.1, 1.3, -1.5, 1]); // on a wall, normal towards the camera
   const anchors = new Set();
+  // mock.setHit(x, y, z) moves the hit point (the reticle) on the wall; each anchor keeps the
+  // pose it was created at; a space with .ray is a tap's targetRaySpace (see xrMockTap)
+  window.mock = { hitM, V, P, setHit(x, y, z) { hitM[12] = x; hitM[13] = y; hitM[14] = z; } };
   const frame = {
     getViewerPose: () => ({ views: [view] }),
     getDepthInformation: () => depthInfo,
     getHitTestResults: () => [{ getPose: () => ({ transform: { matrix: hitM } }),
-      createAnchor: async () => { const a = { anchorSpace: {}, delete() { anchors.delete(a); } }; anchors.add(a); return a; } }],
+      createAnchor: async () => { const a = { anchorSpace: { matrix: hitM.slice() }, delete() { anchors.delete(a); } }; anchors.add(a); return a; } }],
     trackedAnchors: anchors,
-    getPose: () => ({ transform: { matrix: hitM } }),
+    getPose: (space) => ({ transform: { matrix: space && (space.ray || space.matrix) || hitM } }),
+  };
+  // A screen tap at view UV (u, v) (top-left origin): a select event from a transient 'screen'
+  // input source whose target ray goes from the camera through that point.
+  window.xrMockTap = (u, v, { noRay = false } = {}) => {
+    const dc = [(2 * u - 1) / P[0], (1 - 2 * v) / P[5], -1];                   // camera frame
+    const d = [0, 1, 2].map((r) => V[r] * dc[0] + V[4 + r] * dc[1] + V[8 + r] * dc[2]);
+    const nz = Math.hypot(...d), z = d.map((x) => -x / nz);                    // pose -Z = ray
+    const xr_ = [z[2], 0, -z[0]], nx = Math.hypot(...xr_), x = xr_.map((q) => q / nx); // up x z
+    const y = [z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2], z[0] * x[1] - z[1] * x[0]];
+    const ray = new Float32Array([...x, 0, ...y, 0, ...z, 0, V[12], V[13], V[14], 1]);
+    const ev = new Event('select');
+    ev.frame = noRay ? { getPose: () => null } : frame;
+    ev.inputSource = { targetRayMode: 'screen', targetRaySpace: { ray } };
+    session.dispatchEvent(ev);
   };
   class FakeSession extends EventTarget {
     constructor() { super(); this.enabledFeatures = ['camera-access', 'dom-overlay', 'depth-sensing', 'hit-test', 'anchors', 'local', 'viewer'];
@@ -218,12 +250,14 @@ window.xrMockSession = async function xrMockSession({ frames = 20, stayIn = null
   } });
   const wait = (k) => new Promise((r) => { let c = 0; const step = () => (++c >= k ? r() : requestAnimationFrame(step)); requestAnimationFrame(step); });
   await xr.enter();
-  const results = {};
+  window.mockSession = session;
+  const startMode = xr.report().mode;
+  const results = { startMode };
   if (stayIn) {
     xr.settings.mode = stayIn;
     if (stayIn === 'windows') session.dispatchEvent(new Event('select'));
     await wait(5);
-    return { report: xr.report(), session };
+    return { startMode, report: xr.report(), session };
   }
   for (const mode of ['filter', 'depth', 'threshold', 'gated', 'edges', 'windows']) {
     xr.settings.mode = mode;
@@ -231,10 +265,11 @@ window.xrMockSession = async function xrMockSession({ frames = 20, stayIn = null
     await wait(frames / 4 | 0 || 2);
     results[mode] = { errors: Object.fromEntries(xr.debug.errors), work: xr.debug.work };
   }
-  document.querySelector('.xr-panel .btn').click();               // Capture A
+  const btn = (t) => [...document.querySelectorAll('.xr-panel .btn')].find((x) => x.textContent.startsWith(t));
+  btn('Capture A').click();
   await wait(3);
   V[12] = 0.2;                                                     // move 20 cm right
-  [...document.querySelectorAll('.xr-panel .btn')][1].click();    // Capture B
+  btn('Capture B').click();
   await wait(3);
   const rep = xr.report();
   await xr.exit();

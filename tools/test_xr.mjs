@@ -2,6 +2,7 @@
 // the epipolar pipeline on the synthetic pair.  Run from the repo root:  node tools/test_xr.mjs
 import {
   projectToView, uvToPixel, pixelToUv, makeWindowAxes, windowCorners, projectCorners, pointInQuad,
+  rayFromPose, rayWindowHit, pickWindow,
   decodeDepth, copyRawDepth, depthBufferUV, depthAtViewUV, viewUVFromViewportUV,
   intrinsicsForImage, projectionFromIntrinsics, fitLongSide, clipLine, xformPoint, mat4InvRigid,
 } from '../js/xr/xrmath.js';
@@ -68,6 +69,42 @@ const P = [0.75, 0, 0, 0, 0, 1, 0, 0, 0, 0, -(f + n) / (f - n), -1, 0, 0, -2 * f
   check('projected corners match a hand-written pinhole', closeArr(q.flat(), byHand.flat(), 1e-12));
   check('far edge is above the near edge in the image', q[0][1] < q[3][1] && q[1][1] < q[2][1]);
   check('quad centre is inside, a far point is outside', pointInQuad(projectToView(P, pose, [0, 0, -2]).uv, q) && !pointInQuad([0.02, 0.02], q));
+  // tap rays against the floor window (0.4 x 0.3 m centred at (0, 0, -2))
+  const rp = rayFromPose(pose);
+  check('rayFromPose: origin = camera position, dir = view -Z', closeArr(rp.origin, camPos, 1e-12) && close(Math.hypot(...rp.dir), 1, 1e-12));
+  const dirTo = (X) => { const d = [X[0] - camPos[0], X[1] - camPos[1], X[2] - camPos[2]]; const k = Math.hypot(...d); return d.map((v) => v / k); };
+  let h = rayWindowHit(camPos, dirTo([0, 0, -2]), hit, axes, 0.4, 0.3);
+  check('ray to the window centre hits it at (0, 0)', h.hit && close(h.x, 0, 1e-12) && close(h.y, 0, 1e-12) && close(h.t, Math.hypot(1.5, 2), 1e-12), `t ${h.t}`);
+  h = rayWindowHit(camPos, dirTo([0.15, 0, -1.9]), hit, axes, 0.4, 0.3);
+  check('ray to a point inside, off centre: hit at (0.15, +0.1)', h.hit && close(h.x, 0.15, 1e-12) && close(h.y, 0.1, 1e-12), `${h.x}, ${h.y}`);
+  h = rayWindowHit(camPos, dirTo([0.3, 0, -2]), hit, axes, 0.4, 0.3);
+  check('ray to the plane outside the rectangle misses (outside)', !h.hit && h.reason === 'outside', h.reason);
+  h = rayWindowHit(camPos, dirTo([0, 0, -2.2]), hit, axes, 0.4, 0.3);
+  check('ray just beyond the far edge misses', !h.hit && h.reason === 'outside');
+  h = rayWindowHit([0, 1.5, 0], [0, 0, -1], hit, axes, 0.4, 0.3);
+  check('ray parallel to the plane: no hit, reason parallel', !h.hit && h.reason === 'parallel', h.reason);
+  h = rayWindowHit([0, 0, -2], [1, 0, 0], hit, axes, 0.4, 0.3);
+  check('ray lying in the plane: no hit, reason parallel', !h.hit && h.reason === 'parallel', h.reason);
+  h = rayWindowHit(camPos, [0, 1, 0], hit, axes, 0.4, 0.3);
+  check('window behind the ray origin (looking away): no hit, reason behind', !h.hit && h.reason === 'behind', h.reason);
+  h = rayWindowHit(camPos, dirTo([0, 0, -2]).map((v) => -v), hit, axes, 0.4, 0.3);
+  check('reversed ray through the window centre: behind, not a hit', !h.hit && h.reason === 'behind');
+  // pickWindow: nearest of two windows on the same line of sight; misses return -1
+  const near = [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1.5, -1, 1];   // wall-like, normal +z, at z = -1
+  const far = [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1.5, -3, 1];
+  const ax = makeWindowAxes(near, camPos, 'surface');
+  const rects = [{ pose: far, axes: ax, w: 0.4, h: 0.3 }, { pose: near, axes: ax, w: 0.4, h: 0.3 }];
+  check('pickWindow returns the nearer of two overlapping windows', pickWindow(camPos, [0, 0, -1], rects) === 1);
+  check('pickWindow returns -1 when no window is hit', pickWindow(camPos, [0, 1, 0], rects) === -1 && pickWindow(camPos, dirTo([1, 1.5, -1]), rects) === -1);
+  // rotated anchor pose: the window's axes are in the anchor frame, the ray in world coordinates
+  const rot = [0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, -2, 0, 0, 1];      // 90 deg about y, at (-2, 0, 0)
+  const ra = { ex: [1, 0, 0], ey: [0, 0, 1] };                          // world ex = (0,0,-1), ey = (1,0,0)
+  h = rayWindowHit([-2, 2, 0], [0, -1, 0], rot, ra, 0.4, 0.3);
+  check('rotated anchor: straight-down ray at the centre hits', h.hit && close(h.t, 2, 1e-12));
+  h = rayWindowHit([-2 + 0.1, 2, -0.15], [0, -1, 0], rot, ra, 0.4, 0.3);
+  check('rotated anchor: offsets map to window axes (x 0.15, y 0.1)', h.hit && close(h.x, 0.15, 1e-12) && close(h.y, 0.1, 1e-12), `${h.x}, ${h.y}`);
+  h = rayWindowHit([-2 + 0.18, 2, 0], [0, -1, 0], rot, ra, 0.4, 0.3);
+  check('rotated anchor: 0.18 m along world x is outside the 0.3 m side', !h.hit && h.reason === 'outside');
   // wall: hit pose with y axis = +z (normal facing the camera at the origin), on a wall at z = -3
   const wall = [1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 1, -3, 1]; // x->x, y->z, z->-y
   const wa = makeWindowAxes(wall, [0, 1, 0], 'surface');
