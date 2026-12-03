@@ -22,6 +22,7 @@ export const techniques = [
     title: 'Region growing',
     blurb: 'Starting from a seed pixel, neighbours join the region while they stay close to the seed value, |I(q) &minus; I(s)| &le; T, or, in mean mode, close to the running mean of the region, |I(q) &minus; &mu;<sub>R</sub>| &le; T.',
     kind: 'still',
+    liveMaxSize: 480,
     params: [
       { id: 'seed', label: 'Seed (tap the image)', type: 'point', value: { x: 0.5, y: 0.5 } },
       { id: 'threshold', label: 'Threshold T', type: 'range', min: 1, max: 150, step: 1, value: 50 },
@@ -86,6 +87,7 @@ export const techniques = [
     title: 'Connected components',
     blurb: 'Threshold the grey image at T, then give every connected group of foreground pixels its own label and colour. With 4-connectivity only edge neighbours link; with 8-connectivity diagonal neighbours link too.',
     kind: 'still',
+    liveMaxSize: 480,
     params: [
       { id: 'T', label: 'Threshold T', type: 'range', min: 0, max: 255, step: 1, value: 128 },
       { id: 'invert', label: 'Dark objects (grey ≤ T)', type: 'toggle', value: false },

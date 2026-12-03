@@ -2,9 +2,11 @@
 // and building the hash. No DOM, so tools/test.mjs can import it.
 
 /** Hash keys used by the page itself; technique param ids must not use these. */
-export const GLOBAL_KEYS = ['t', 'q', 'hist', 'hm', 'cmp', 'fit'];
+export const GLOBAL_KEYS = ['t', 'q', 'hist', 'hm', 'cmp', 'fit', 'sr'];
 
-export const GLOBAL_DEFAULTS = { q: 960, hist: false, hm: 'grey', cmp: true, fit: 'cover' };
+export const GLOBAL_DEFAULTS = { q: 960, hist: false, hm: 'grey', cmp: true, fit: 'cover', sr: 'auto' };
+/** Values of `sr`, the rate cap for still techniques on live video (see js/slowlive.js). */
+export const SLOW_RATE_VALUES = ['auto', '2', '1', '0.5'];
 export const QUALITIES = [480, 720, 960, 1280];
 
 const KERNEL_LIMIT = 32;
@@ -117,6 +119,7 @@ function sanitiseGlobal(key, raw) {
     case 'hist': case 'cmp': return sanitise({ type: 'toggle', value: GLOBAL_DEFAULTS[key] }, raw);
     case 'hm': return raw === 'rgb' || raw === 'grey' ? raw : GLOBAL_DEFAULTS.hm;
     case 'fit': return raw === 'contain' || raw === 'cover' ? raw : GLOBAL_DEFAULTS.fit;
+    case 'sr': return SLOW_RATE_VALUES.includes(String(raw)) ? String(raw) : GLOBAL_DEFAULTS.sr;
     default: return undefined;
   }
 }

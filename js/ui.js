@@ -46,6 +46,7 @@ const GLOBAL_DEFS = [
   { id: 'hm', label: 'Histogram of', type: 'select', options: [{ value: 'grey', label: 'Grey' }, { value: 'rgb', label: 'RGB' }] },
   { id: 'q', label: 'Quality', type: 'select', options: QUALITIES.map((q) => ({ value: String(q), label: String(q) })) },
   { id: 'fit', label: 'Fit', type: 'select', options: [{ value: 'cover', label: 'Fill' }, { value: 'contain', label: 'Whole image' }] },
+  { id: 'sr', label: 'Slow techniques', type: 'select', options: [{ value: 'auto', label: 'Auto' }, { value: '2', label: '2 Hz' }, { value: '1', label: '1 Hz' }, { value: '0.5', label: '0.5 Hz' }] },
 ];
 
 export function createUI(h) {
@@ -115,7 +116,7 @@ export function createUI(h) {
       out.remove();
       set = (v) => { state = !!v; b.setAttribute('aria-pressed', state ? 'true' : 'false'); };
     } else if (def.type === 'point') {
-      // not a control: the value is set by tapping the frozen image (main.js)
+      // not a control: the value is set by tapping the image (main.js)
       row.classList.add('inline');
       lab.querySelector('.ctl-name').innerHTML = def.hint || 'Tap the image to set the seed';
       lab.appendChild(out);
@@ -288,6 +289,14 @@ export function createUI(h) {
     c.width = img.width; c.height = img.height;
     c.getContext('2d').putImageData(img instanceof ImageData ? img : new ImageData(img.data, img.width, img.height), 0, 0);
   };
+  /** Photo B slot: 'manual' (Capture B), or with live video and photo A, 'live' / 'hold'. */
+  ui.setPairB = (mode) => {
+    const b = $('[data-action="capB"]');
+    b.querySelector('span').textContent = mode === 'live' ? 'B: live' : mode === 'hold' ? 'B: hold' : 'Capture B';
+    b.dataset.mode = mode;
+    if (mode === 'manual') b.removeAttribute('aria-pressed');
+    else b.setAttribute('aria-pressed', mode === 'hold' ? 'true' : 'false');
+  };
   /** showing: the matches canvas is up; ready: both photos and a result exist. */
   ui.setPairView = (showing, ready) => {
     app.classList.toggle('pair-on', !!showing);
@@ -332,7 +341,6 @@ export function createUI(h) {
   };
   ui.clearNote = () => { $('#note').hidden = true; };
 
-  ui.showHint = (on) => { $('#hint').hidden = !on; };
   ui.setBusy = (on, frac) => {
     const b = $('#busy');
     b.hidden = !on;

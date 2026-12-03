@@ -11,7 +11,7 @@
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23fff'/%3E%3Cpath d='M0 0h4v4H0zM8 0h4v4H8zM4 4h4v4H4zM12 4h4v4h-4zM0 8h4v4H0zM8 8h4v4H8zM4 12h4v4H4zM12 12h4v4h-4z'/%3E%3Ccircle cx='8' cy='8' r='1.6' fill='%23e30613'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="lens.css">
 <link rel="stylesheet" href="xr.css">
-<script type="module" src="js/main.js?b=1203c"></script>
+<script type="module" src="js/main.js?b=1203d"></script>
 </head>
 <body>
 <div id="app" data-source="none">
@@ -39,10 +39,6 @@
     <div class="hist-cap num"><span>0</span><span id="hist-lab">Grey</span><span>255</span></div>
   </aside>
 
-  <div id="hint" class="hint panel" hidden>
-    <p>This technique works on a single still image.</p>
-    <button type="button" class="btn primary" data-action="freeze">Freeze frame</button>
-  </div>
   <div id="busy" class="busy panel" hidden><span class="busy-bar"><span id="busy-fill"></span></span><span class="num">Working</span></div>
   <div id="still-text" class="still-text panel num" hidden></div>
   <div id="note" class="note panel" role="status" hidden></div>
@@ -86,7 +82,7 @@
         <button type="button" class="btn" data-action="photo">Load photo</button>
         <button type="button" class="btn" id="start-ar" hidden>Enter AR</button>
       </div>
-      <p class="start-msg" style="opacity:.6">Build 3 Dec · 3</p>
+      <p class="start-msg" style="opacity:.6">Build 3 Dec · 4</p>
       <p id="start-msg" class="start-msg" role="alert" hidden></p>
     </div>
   </section>
@@ -136,7 +132,7 @@
   <p>Clipping a small percentage stops a few very dark or very bright pixels from fixing the limits.</p>
 </template>
 <template data-about="kmeans">
-  <p>The centres start at evenly spaced grey levels, so the result is the same each time. The image is reduced to at most 640 px on the long side first.</p>
+  <p>The centres start at evenly spaced grey levels, so the result is the same each time. The image is reduced to at most 640 px on the long side first (320 px on live video).</p>
   <p class="cv">OpenCV: <code>cv2.kmeans(data, k, None, criteria, attempts, flags)</code></p>
 </template>
 <template data-about="box">
@@ -191,6 +187,7 @@
 </template>
 <template data-about="sift-matching">
   <p>Two photos of the same scene from slightly different viewpoints give the most matches. Lowering the ratio keeps fewer but more reliable matches.</p>
+  <p>With the camera running, photo B follows the camera once A is captured. <b>B: live</b> switches to <b>B: hold</b>, which keeps the current pair for trying the ratio test.</p>
   <p class="cv">OpenCV: <code>cv2.BFMatcher().knnMatch(dA, dB, k=2)</code>, keep <code>m</code> when <code>m.distance &lt; ratio * n.distance</code></p>
 </template>
 <template data-about="radial">

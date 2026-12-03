@@ -39,6 +39,7 @@ export const techniques = [
     title: 'Hough lines',
     blurb: 'Each Canny edge pixel (x, y) votes for every line through it, d = x cos &theta; + y sin &theta; (origin at the top-left corner, y pointing down). Peaks in the (d, &theta;) accumulator with at least the threshold number of votes are reported as lines.',
     kind: 'still',
+    liveMaxSize: 480,
     params: [
       { id: 'sigma', label: 'Blur σ', type: 'range', min: 0, max: 4, step: 0.1, value: 1 },
       { id: 'low', label: 'Canny low', type: 'range', min: 0, max: 500, step: 5, value: 50 },

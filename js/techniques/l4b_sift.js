@@ -153,10 +153,12 @@ export function ratioMatches(data, ratio) {
   return out;
 }
 
-export function pairText(data, ratio) {
+/** Status line; `short` gives a compact form (used while photo B is live). */
+export function pairText(data, ratio, short = false) {
   if (!data) return '';
   const nA = data.A.keypoints.length / 4, nB = data.B.keypoints.length / 4;
   const nC = data.candidates.length / 5, nM = ratioMatches(data, ratio).length / 2;
+  if (short) return `${nM} of ${nC} matches · A ${nA} · B ${nB} keypoints`;
   return `A: ${nA} keypoints, B: ${nB} keypoints. Nearest-neighbour matches before the ratio test: ${nC}; ` +
          `after the ratio test (${ratio.toFixed(2)}): ${nM}.`;
 }
@@ -258,6 +260,7 @@ export const techniques = [
            'kept only if they have enough contrast and are not on an edge. ' +
            'A circle’s radius follows the keypoint scale σ and its tick the dominant gradient orientation.',
     kind: 'still',
+    liveMaxSize: 320,
     params: [
       { id: 'view', label: 'Show', type: 'select', value: 'kept', options: [
         { value: 'kept', label: 'Kept keypoints' },
@@ -283,6 +286,9 @@ export const techniques = [
     ],
     // Worker-safe; result.overlayData goes to drawPair on the main thread.
     runPair: async (imageA, imageB, p, helpers) => runPair(imageA, imageB, p),
+    // Split form of runPair, so the shell can keep photo A's features while photo B is live.
+    pairFeatures: (image, p) => computeFeatures(image, p),
+    pairMatch: (fA, fB, p) => { const overlayData = pairData(fA, fB); return { overlayData, text: pairText(overlayData, +(p.ratio ?? 0.75)) }; },
     drawPair,
     pairText,
   },

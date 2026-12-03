@@ -7,6 +7,7 @@ import * as cam from './camera.js';
 import { makeTestImage } from './testimage.js';
 import { createUI, message } from './ui.js';
 import { makeHelpers, makeImage } from './stillhelpers.js';
+import { capMs, jobMaxSize, newRate, noteResult, rateLabel, runPairJob } from './slowlive.js';
 import { initXR } from "./xr/index.js";
 
 const search = new URLSearchParams(location.search);
@@ -41,9 +42,14 @@ const state = {
   lastError: null,
   lost: false,
   still: { key: null, jobId: 0, running: false, busy: false, shown: null, text: null, overlay: null, overlayData: null,
-           hasImage: false, size: null, error: null },
-  // two-photo techniques: captured photos (ImageData, long side <= PAIR_MAX) and the last result
-  pair: { A: null, B: null, verA: 0, verB: 0, key: null, data: null, techId: null, text: null, showing: false, timer: 0 },
+           hasImage: false, size: null, inSize: null, error: null, liveLast: 0 },
+  // two-photo techniques: captured photos (ImageData, long side <= PAIR_MAX) and the last result.
+  // With live video and photo A, photo B is the live frame ('live') or the last matched one ('hold');
+  // want: the matches view should be up (live B cycles run only then); featA: photo A feature runs.
+  pair: { A: null, B: null, verA: 0, verB: 0, key: null, data: null, techId: null, text: null, showing: false, timer: 0,
+          bMode: 'live', want: false, featA: 0, dataB: null, dataVerB: 0 },
+  // slow-live rate (still techniques on live video, live photo B): hz, ms per job, job image size
+  slow: newRate(),
 };
 for (const t of techniques) state.params[t.id] = paramDefaults(t);
 
@@ -162,6 +168,10 @@ function currentUpload() {
 }
 
 function isStill() { return state.source === 'image' || (state.source === 'camera' && state.frozen); }
+function cameraLive() { return state.source === 'camera' && !state.frozen; }
+/** Photo B follows the live camera (A captured, B not held); cycles run while the matches view is wanted. */
+function liveB(t) { return t.kind === 'pair' && cameraLive() && !!state.pair.A && state.pair.bMode === 'live'; }
+function slowLive(t) { return cameraLive() && (t.kind === 'still' || (liveB(t) && state.pair.want)); }
 
 function reportError(e) {
   const msg = String((e && e.message) || e);
@@ -198,12 +208,21 @@ function renderFrame() {
     scheduleStill(t, p);
     const s = state.still;
     const tex = g.named('lens.still');
-    if (s.shown && s.shown.techId === t.id && s.shown.srcVersion === srcVersion) {
+    if (s.shown && !s.shown.live && s.shown.techId === t.id && s.shown.srcVersion === srcVersion) {
       stillShown = true;
       if (s.hasImage && tex) out = tex;   // a result with only overlay data is drawn over the original
     }
+  } else if (t.kind === 'still') {
+    // live video: run on a grabbed frame, show the result with the frame it came from
+    scheduleLive(t, p, work);
+    const s = state.still;
+    if (s.shown && s.shown.live && s.shown.techId === t.id) {
+      const tex = g.named(s.hasImage ? 'lens.still' : 'lens.live' + s.shown.slot);
+      if (tex) { out = tex; stillShown = true; }
+    }
   } else if (t.kind === 'pair') {
-    schedulePair(t, p);
+    if (liveB(t)) { if (state.pair.want) schedulePairLive(t, p); }
+    else schedulePair(t, p);
   }
   lastOut = out;
   lastWork = work;
@@ -242,7 +261,7 @@ function drawOverlay(t, p, vm, stillShown) {
   }
   try {
     if (t.overlay) t.overlay(octx, info, p);
-    if (shapes) drawShapes(octx, shapes, info, state.still.size);
+    if (shapes) drawShapes(octx, shapes, info, state.still.size || state.still.inSize);
     if (data) {
       // drawOverlay(ctx, w, h, data, p) draws for a w × h CSS-px box showing the whole image
       const d = info.dpr;
@@ -326,8 +345,7 @@ function scheduleStill(t, p) {
 function runStillJob(t, p) {
   const work = g.named('lens.work');
   if (!work || state.lost) return;
-  const m = t.maxSize || 640;
-  const k = Math.min(1, m / Math.max(work.width, work.height));
+  const k = Math.min(1, jobMaxSize(t, false) / Math.max(work.width, work.height));
   const img = g.read(work, Math.round(work.width * k), Math.round(work.height * k));
   const s = state.still;
   const id = ++s.jobId;
@@ -335,17 +353,46 @@ function runStillJob(t, p) {
     image: { width: img.width, height: img.height, data: new Uint8ClampedArray(img.data.buffer) } });
 }
 
+/** A slow-live job of the same technique is running: let it finish (never starve it with newer frames). */
+function liveJobRunning(t) {
+  const s = state.still;
+  return s.busy && s.pending && s.pending.live && s.pending.techId === t.id;
+}
+
+/**
+ * Still technique on live video: when no job of this technique is running and the rate cap allows,
+ * grab the current frame (long side <= liveMaxSize), keep a copy of it for the display, and run.
+ * A running job of another technique or a full-size still job is replaced.
+ */
+function scheduleLive(t, p, work, force = false) {
+  const s = state.still;
+  if (liveJobRunning(t) || state.lost) return false;
+  const now = performance.now();
+  if (!force && now - s.liveLast < capMs(state.globals.sr)) return false;
+  clearTimeout(s.timer); s.queued = false;
+  const k = Math.min(1, jobMaxSize(t, true) / Math.max(work.width, work.height));
+  const img = g.read(work, Math.max(1, Math.round(work.width * k)), Math.max(1, Math.round(work.height * k)));
+  // two display copies of the source frame: the one on screen and the one being processed
+  const slot = s.shown && s.shown.live && s.shown.slot === 0 ? 1 : 0;
+  g.copy(work, g.persistent('lens.live' + slot, work.width, work.height));
+  s.liveLast = now;
+  const id = ++s.jobId;
+  dispatch({ id, techId: t.id, srcVersion, live: true, slot, t0: now, params: JSON.parse(JSON.stringify(p)),
+    image: { width: img.width, height: img.height, data: new Uint8ClampedArray(img.data.buffer) } });
+  return true;
+}
+
 /** Send a job (still or pair) to the worker, or run it here when module workers are unavailable. */
 function dispatch(payload) {
   const s = state.still;
   s.pending = payload;
   s.busy = true;
-  ui.setBusy(true, 0);
+  ui.setBusy(!payload.live, 0);   // no busy bar for slow-live cycles
   let w = getWorker();
   if (w && s.running) { w.terminate(); worker = null; w = getWorker(); }
   if (w) {
     s.running = true;
-    const { srcVersion: _v, ...msg } = payload;
+    const { srcVersion: _v, slot: _s, t0: _t, verKey: _k, ...msg } = payload;
     w.postMessage(msg);
   } else {
     runInline(payload);
@@ -353,17 +400,19 @@ function dispatch(payload) {
 }
 
 const copyImage = (im) => makeImage(im.width, im.height, new Uint8ClampedArray(im.data));
+const inlinePairCache = { key: null, features: null };
 
 async function runInline(payload) {
   const t = byId[payload.techId];
   const id = payload.id;
   try {
     const helpers = makeHelpers((f) => onStillMessage({ id, progress: f }));
-    const res = (payload.pair
-      ? await t.runPair(copyImage(payload.imageA), copyImage(payload.imageB), payload.params, helpers)
-      : await t.runStill(copyImage(payload.image), payload.params, helpers)) || {};
+    let res, aComputed;
+    if (payload.pair) ({ res, aComputed } = await runPairJob(t, payload, helpers, inlinePairCache, copyImage));
+    else res = (await t.runStill(copyImage(payload.image), payload.params, helpers)) || {};
     onStillMessage({ id, ok: true, result: { image: res.image || null, text: res.text == null ? null : String(res.text),
-      overlay: Array.isArray(res.overlay) ? res.overlay : null, overlayData: res.overlayData == null ? null : res.overlayData } });
+      overlay: Array.isArray(res.overlay) ? res.overlay : null, overlayData: res.overlayData == null ? null : res.overlayData,
+      aComputed } });
   } catch (e) {
     onStillMessage({ id, ok: false, error: String((e && e.message) || e) });
   }
@@ -373,28 +422,37 @@ const stillWaiters = [];
 function onStillMessage(m) {
   const s = state.still;
   if (!m || m.id !== s.jobId) return;
-  if ('progress' in m && !('ok' in m)) { ui.setBusy(true, m.progress); return; }
+  if ('progress' in m && !('ok' in m)) { if (!(s.pending && s.pending.live)) ui.setBusy(true, m.progress); return; }
   const job = s.pending;
   s.running = false;
   s.busy = false;
   s.pending = null;
   ui.setBusy(false);
   if (m.ok && job && job.pair) {
+    if (m.result && m.result.aComputed) state.pair.featA++;
+    if (job.live) noteResult(state.slow, job.techId, performance.now(), job.t0, job.imageB.width, job.imageB.height);
     onPairResult(job, m.result || {});
     s.error = null;
   } else if (m.ok) {
     const r = m.result || {};
-    s.hasImage = !!r.image;
-    if (r.image && !state.lost) {
-      g.upload('lens.still', r.image, { mipmap: false });
-      s.size = { width: r.image.width, height: r.image.height };
-    } else if (!r.image) s.size = null;
-    s.text = r.text || null;
-    s.overlay = r.overlay || null;
-    s.overlayData = r.overlayData || null;
-    s.error = null;
-    s.shown = { techId: job ? job.techId : state.techId, srcVersion: job ? job.srcVersion : srcVersion };
-    if (!job || job.techId === state.techId) ui.setStillText(s.text);
+    if (job && job.live && (job.techId !== state.techId || !cameraLive())) {
+      // a live result that arrived after a technique switch or a freeze: drop it
+    } else {
+      s.hasImage = !!r.image;
+      if (r.image && !state.lost) {
+        g.upload('lens.still', r.image, { mipmap: false });
+        s.size = { width: r.image.width, height: r.image.height };
+      } else if (!r.image) s.size = null;
+      s.inSize = job && job.image ? { width: job.image.width, height: job.image.height } : null;
+      s.text = r.text || null;
+      s.overlay = r.overlay || null;
+      s.overlayData = r.overlayData || null;
+      s.error = null;
+      s.shown = { techId: job ? job.techId : state.techId, srcVersion: job ? job.srcVersion : srcVersion,
+        live: !!(job && job.live), slot: job ? job.slot : 0 };
+      if (job && job.live) noteResult(state.slow, job.techId, performance.now(), job.t0, job.image.width, job.image.height);
+      if (!job || job.techId === state.techId) ui.setStillText(s.text);
+    }
   } else {
     s.error = m.error;
     state.lastError = m.error;
@@ -410,6 +468,8 @@ function resetStill() {
   clearTimeout(s.timer);
   s.queued = false;
   s.key = null; s.shown = null; s.text = null; s.overlay = null; s.overlayData = null; s.hasImage = false;
+  s.liveLast = 0;
+  state.slow = newRate();
   if (byId[state.techId].kind !== 'pair') ui.setStillText(null);
 }
 
@@ -444,13 +504,13 @@ function transformedCopy(img, deg = 12, scale = 0.8, dx = 18, dy = -10) {
   return makeImage(w, h, out);
 }
 
-/** The current camera frame or still image as ImageData, long side <= PAIR_MAX. */
-function grabPhoto() {
+/** The current camera frame or still image as ImageData, long side <= maxSide (PAIR_MAX). */
+function grabPhoto(maxSide = PAIR_MAX, fresh = true) {
   if (!g || state.lost) return null;
-  if (state.source === 'camera' && !state.frozen && cam.frameReady(video)) g.upload('lens.src', video, { mipmap: true });
+  if (fresh && state.source === 'camera' && !state.frozen && cam.frameReady(video)) g.upload('lens.src', video, { mipmap: true });
   const up = g.named('lens.src');
   if (!up || state.source === 'none') return null;
-  const k = Math.min(1, PAIR_MAX / Math.max(up.width, up.height));
+  const k = Math.min(1, maxSide / Math.max(up.width, up.height));
   const r = g.read(up, Math.max(1, Math.round(up.width * k)), Math.max(1, Math.round(up.height * k)));
   return makeImage(r.width, r.height, new Uint8ClampedArray(r.data.buffer, r.data.byteOffset, r.data.byteLength));
 }
@@ -464,8 +524,51 @@ function capture(which) {
   P[which] = img;
   P['ver' + which]++;
   ui.setPairThumb(which, img);
-  if (!(P.A && P.B)) { P.data = null; showPair(false); updateHint(); }
+  if (cameraLive()) {
+    // with live video, capturing A starts live matching (B follows the camera); capturing B holds it
+    if (which === 'A') { P.bMode = 'live'; P.want = true; state.slow = newRate(); }
+    else if (P.A) P.bMode = 'hold';
+  }
+  if (!(P.A && P.B)) { P.data = null; showPair(false); }
+  updateHint();
   dirty = true;
+  return true;
+}
+
+/** Photo B with live video: 'live' follows the camera, 'hold' keeps the B of the matches on screen. */
+function setBMode(mode) {
+  const P = state.pair;
+  if (mode !== 'live' && mode !== 'hold') return false;
+  if (!(cameraLive() && P.A)) return false;
+  if (mode === 'hold' && P.bMode === 'live' && P.dataB) {
+    P.B = P.dataB; P.verB = P.dataVerB;
+    ui.setPairThumb('B', P.B);
+  }
+  if (mode === 'live') { P.want = true; state.slow = newRate(); }
+  P.bMode = mode;
+  updateHint();
+  dirty = true;
+  return true;
+}
+
+const pairAKey = (t, p) => `${state.pair.verA}|${JSON.stringify(computeParams(t, p))}`;
+
+/** Live photo B: grab the current frame as B and match it against A (A's features are reused). */
+function schedulePairLive(t, p, force = false) {
+  const s = state.still, P = state.pair;
+  if (liveJobRunning(t) || state.lost) return false;
+  const now = performance.now();
+  if (!force && now - s.liveLast < capMs(state.globals.sr)) return false;
+  const img = grabPhoto(t.liveMaxSize || PAIR_MAX, false);
+  if (!img) return false;
+  clearTimeout(P.timer); s.queued = false;
+  P.B = img; P.verB++;
+  ui.setPairThumb('B', img);
+  s.liveLast = now;
+  const id = ++s.jobId;
+  const copy = (im) => ({ width: im.width, height: im.height, data: new Uint8ClampedArray(im.data) });
+  dispatch({ id, techId: t.id, pair: true, live: true, t0: now, verA: P.verA, verB: P.verB, verKey: `${P.verA}|${P.verB}`,
+    aKey: pairAKey(t, p), params: JSON.parse(JSON.stringify(p)), imageA: copy(P.A), imageB: copy(img) });
   return true;
 }
 
@@ -483,13 +586,18 @@ function schedulePair(t, p) {
     const s = state.still;
     const id = ++s.jobId;
     const copy = (im) => ({ width: im.width, height: im.height, data: new Uint8ClampedArray(im.data) });
-    dispatch({ id, techId: t.id, pair: true, verKey: `${P.verA}|${P.verB}`, params: JSON.parse(JSON.stringify(p)),
-      imageA: copy(P.A), imageB: copy(P.B) });
+    dispatch({ id, techId: t.id, pair: true, verKey: `${P.verA}|${P.verB}`, aKey: pairAKey(t, p),
+      params: JSON.parse(JSON.stringify(p)), imageA: copy(P.A), imageB: copy(P.B) });
   }, fresh ? 0 : 300);
 }
 
 function onPairResult(job, r) {
   const P = state.pair;
+  if (job.live) {
+    // drop a live result for another technique, an older photo A, or after B was held on another frame
+    if (job.techId !== state.techId || job.verA !== P.verA) return;
+    if (P.bMode !== 'live' && job.verB !== P.verB) return;
+  }
   const d = r.overlayData;
   if (d && d.A && d.A.image) d.A.image = toImageData(d.A.image);
   if (d && d.B && d.B.image) d.B.image = toImageData(d.B.image);
@@ -497,14 +605,25 @@ function onPairResult(job, r) {
   P.techId = job.techId;
   P.verKey = job.verKey;
   P.text = r.text || null;
-  if (job.techId === state.techId) showPair(!!P.data);
+  if (job.live) {
+    P.dataB = toImageData(job.imageB); P.dataVerB = job.verB;
+    // the recompute key of this result, so holding B on it does not recompute
+    P.key = `${job.techId}|${job.verA}|${job.verB}|${JSON.stringify(computeParams(byId[job.techId], job.params))}`;
+    showPair(P.want && !!P.data);
+  } else if (job.techId === state.techId) showPair(!!P.data);
 }
 
 function pairTextNow(t) {
   const P = state.pair;
   if (!P.data || P.techId !== t.id) return null;
   const p = state.params[t.id];
-  return typeof t.pairText === 'function' ? t.pairText(P.data, +(p.ratio ?? 0.75)) : P.text;
+  const ratio = +(p.ratio ?? 0.75);
+  if (cameraLive() && P.A && typeof t.pairText === 'function') {
+    // live video: compact line, with the rate while photo B is live
+    const short = t.pairText(P.data, ratio, true);
+    return P.bMode === 'live' ? `${rateLabel(state.slow)} · ${short}` : `B held · ${short}`;
+  }
+  return typeof t.pairText === 'function' ? t.pairText(P.data, ratio) : P.text;
 }
 
 function showPair(on) {
@@ -544,8 +663,7 @@ function syncHash() {
 
 function updateHint() {
   const t = byId[state.techId];
-  const needFreeze = t.kind === 'still' && state.source === 'camera' && !state.frozen;
-  ui.showHint(needFreeze);
+  ui.setPairB(cameraLive() && state.pair.A ? state.pair.bMode : 'manual');
   if (t.kind === 'pair') ui.setStillText(pairTextNow(t));
   else if (t.kind !== 'still') { ui.setStillText(null); ui.setBusy(false); }
   else if (state.still.shown && state.still.shown.techId === t.id) ui.setStillText(state.still.text);
@@ -561,6 +679,7 @@ function selectTechnique(id, fromUser) {
   const t = byId[id];
   if (!t) return false;
   if (t.kind === 'page') { if (fromUser) openPage(t); return false; }
+  if (state.techId !== id) state.slow = newRate();
   state.techId = id;
   ui.setTechnique(t, state.params[id]);
   ui.setPairMode(t.kind === 'pair');
@@ -597,7 +716,6 @@ function tapImage(clientX, clientY) {
   const t = byId[state.techId];
   const def = t.kind === 'still' && (t.params || []).find((d) => d.type === 'point');
   if (!def || state.source === 'none' || !state.work.width) return false;
-  if (state.source === 'camera' && !state.frozen) freeze();
   const r = canvas.getBoundingClientRect();
   const sx = canvas.width / Math.max(1, r.width);
   const vm = viewMap(state.work.width, state.work.height);
@@ -623,6 +741,7 @@ function setGlobal(k, v) {
   else if (k === 'hist' || k === 'cmp') state.globals[k] = !!v;
   else if (k === 'hm') state.globals.hm = v === 'rgb' ? 'rgb' : 'grey';
   else if (k === 'fit') state.globals.fit = v === 'contain' ? 'contain' : 'cover';
+  else if (k === 'sr') { state.globals.sr = ['2', '1', '0.5'].includes(String(v)) ? String(v) : 'auto'; state.slow = newRate(); }
   else return;
   ui.setGlobals(state.globals);
   syncHash();
@@ -749,8 +868,17 @@ function action(name) {
       break;
     case 'save': save(); break;
     case 'capA': capture('A'); break;
-    case 'capB': capture('B'); break;
-    case 'pairview': showPair(!state.pair.showing); break;
+    case 'capB':
+      if (cameraLive() && state.pair.A) setBMode(state.pair.bMode === 'live' ? 'hold' : 'live');
+      else capture('B');
+      break;
+    case 'pairview': {
+      const on = !state.pair.showing;
+      state.pair.want = on;
+      showPair(on);
+      dirty = true;
+      break;
+    }
     case 'reset': {
       const t = byId[state.techId];
       state.params[t.id] = paramDefaults(t);
@@ -822,17 +950,26 @@ function stats() {
   const fmt = state.float ? 'f16' : 'u8';
   const live = state.source === 'camera' && !state.frozen;
   const res = state.work.width ? `${state.work.width}×${state.work.height}` : '—';
-  ui.setStats(live ? `${state.fps.toFixed(0).padStart(2, ' ')} fps · ${res} · ${fmt}` : `${res} · ${fmt}`);
+  const fps = `${state.fps.toFixed(0).padStart(2, ' ')} fps`;
+  const S = state.slow;
+  if (live && slowLive(byId[state.techId])) {
+    // slow-live: rate of results and the size each job works on
+    const size = S.width ? `${S.width}×${S.height}` : '—';
+    ui.setStats(`${rateLabel(S)} · ${size} · ${fps}`);
+  } else ui.setStats(live ? `${fps} · ${res} · ${fmt}` : `${res} · ${fmt}`);
 }
 
 function loop(ts) {
   requestAnimationFrame(loop);
   if (document.hidden) return;
-  const live = state.source === 'camera' && !state.frozen && !state.pair.showing;
+  const t = byId[state.techId];
+  // live video keeps rendering; with the matches view up only while photo B is live
+  const live = cameraLive() && (!state.pair.showing || (liveB(t) && state.pair.want));
   if (!live && !dirty) return;
+  const wasDirty = dirty;
   dirty = false;
   const ok = renderFrame();
-  if (state.pair.showing) drawPairView();
+  if (state.pair.showing && wasDirty) drawPairView();
   if (live && ok) {
     if (lastT) { const f = 1000 / Math.max(1, ts - lastT); state.fps = state.fps ? state.fps * 0.9 + f * 0.1 : f; }
     lastT = ts;
@@ -880,8 +1017,34 @@ window.__lens = {
     return new Promise((res) => stillWaiters.push(res));
   },
   useTestImage,
-  /** Two-photo techniques: capture 'A' or 'B' from the current source; -> boolean. */
+  /** Two-photo techniques: capture 'A' or 'B' from the current source; -> boolean. With live video,
+   *  capturing A starts live matching and capturing B holds that frame. */
   capture,
+  /** With live video and photo A: 'live' (B follows the camera) or 'hold'; -> boolean. */
+  setBMode,
+  /** Slow-live rate: {hz, ms, width, height, count, featA (photo A feature runs), live (bool)}. */
+  slowRate() {
+    return { ...state.slow, featA: state.pair.featA, live: slowLive(byId[state.techId]) };
+  },
+  /**
+   * One slow-live cycle now, ignoring the rate cap: render a frame, start a job if none of this
+   * technique is running, and resolve with slowRate() when its result is in (null when not live).
+   */
+  async liveStep() {
+    const t = byId[state.techId];
+    if (!slowLive(t)) return null;
+    renderFrame();
+    const work = g.named('lens.work');
+    if (!liveJobRunning(t) && work) {
+      if (t.kind === 'still') scheduleLive(t, state.params[t.id], work, true);
+      else schedulePairLive(t, state.params[t.id], true);
+    }
+    if (state.still.busy) await new Promise((res) => stillWaiters.push(res));
+    renderFrame();
+    if (state.pair.showing) drawPairView();
+    stats();
+    return this.slowRate();
+  },
   /** Show (true) or hide (false) the matches view of a two-photo technique. */
   showPair,
   /** Simulate a tap at client (CSS px) coordinates on the image; -> boolean (point param set). */

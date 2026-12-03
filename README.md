@@ -1,9 +1,10 @@
 # COMP0241 Vision Lens
 
 A phone-first page that shows the camera full-screen and applies the COMP0241 image-processing
-techniques live with WebGL2 shaders. A frame can be frozen, or a photo loaded, and the same
-techniques (plus CPU "still" methods) run on the still image. SIFT matching works on two captured
-photos, and the ICP entry (8A) opens a separate point-cloud page, `icp.html`.
+techniques live with WebGL2 shaders. The slower CPU "still" methods also run on live video, at the
+rate the device manages (at most about 10 Hz), and once at full size on a frozen frame or a loaded
+photo. SIFT matching works on two captured photos, or on a captured photo A and the live camera as
+B, and the ICP entry (8A) opens a separate point-cloud page, `icp.html`.
 
 Served by GitHub Pages at <https://dkaka.github.io/comp0241-vision-lens/>. Every URL in the page is
 relative, so it works from that sub-path and from any local server.
@@ -28,20 +29,21 @@ URL switches:
 | `?src=test` | Start on the procedural test image, no camera prompt. |
 | `?fmt=8` | Force RGBA8 render targets (the fallback when half-float targets are unavailable). |
 | `#t=canny&sigma=1.5&…` | Technique id and any non-default parameters; written back as you change things. Values are sanitised on load. A `point` param is written as `seed=0.383,0.534`. `#t=icp` (a page entry) is ignored. |
-| `#…&q=720&hist=1&hm=rgb&cmp=0&fit=contain` | Page options: quality (480/720/960/1280), histogram panel, histogram of grey/rgb, compare wipe, fill/whole image. |
+| `#…&q=720&hist=1&hm=rgb&cmp=0&fit=contain&sr=1` | Page options: quality (480/720/960/1280), histogram panel, histogram of grey/rgb, compare wipe, fill/whole image, rate cap of still techniques on live video (`auto` = 10 Hz, `2`, `1`, `0.5` Hz). |
 
 ## Files
 
 ```
 index.html             shell, start screen, messages (<template data-msg>) and extra About text (<template data-about>)
 lens.css               styles (tokens from the COMP0241 lab tutorials)
-js/main.js             state, URL hash, wiring, render loop, still/pair job dispatch, taps, window.__lens
+js/main.js             state, URL hash, wiring, render loop, still/pair job dispatch (incl. slow-live), taps, window.__lens
 js/camera.js           getUserMedia, front/rear switch, photo import, error mapping
 js/gl.js               WebGL2 wrapper used by every technique (API below)
 js/ui.js               picker, controls generated from params, view options, wipe, histogram panel, pair bar
 js/params.js           pure: defaults, sanitise, hash parse/build
 js/hist.js             pure: histograms, CDF, equalisation / stretch / auto-contrast LUTs
 js/stillhelpers.js     pure: helpers passed to runStill (also seeded RNG)
+js/slowlive.js         pure: slow-live rate cap and rate record, job image size, pair jobs that keep photo A's features
 js/worker.js           module worker that runs still and pair techniques
 js/testimage.js        deterministic 640 × 480 test image
 js/techniques/index.js registry, ordered by lecture (also the 8A ICP page entry)
@@ -53,7 +55,7 @@ icp.html, icp.css      ICP page; links back to the lens (?from= carries the lens
 js/icp/                ICP maths (icp.js), its worker, data loader and the WebGL2 view (view.js)
 data/icp/              bundled depth pair used by icp.html
 tools/check.sh         node syntax check of js/, js/techniques, js/cpu, js/icp, tools + all four test files
-tools/test.mjs         unit tests (histogram/LUT, k-means, params incl. point, hash, registry, test image)
+tools/test.mjs         unit tests (histogram/LUT, k-means, params incl. point, hash, registry, slow-live, test image)
 tools/test_stills.mjs  region growing, connected components, Hough
 tools/test_sift.mjs    SIFT and two-view geometry
 tools/test_icp.mjs     ICP
@@ -82,6 +84,7 @@ not touch the DOM or `window` at import time: the worker imports the same regist
   // optional
   wantsHist: true,             // picking it in the UI switches the histogram panel on
   maxSize: 640,                // still only: long side of the image given to runStill (default 640)
+  liveMaxSize: 320,            // still / pair: long side on live video (default maxSize; pair: 480)
 
   // kind 'live'
   run(g, src, p, ctx) -> target,
@@ -95,7 +98,10 @@ not touch the DOM or `window` at import time: the worker imports the same regist
   photos: ['A', 'B'],
   async runPair(imageA, imageB, p, helpers) -> { overlayData, text? },   // worker-safe
   drawPair(ctx2d, w, h, overlayData, p),      // main thread: draws both photos and the result
-  pairText(overlayData, ratio) -> string,     // main thread: the status line, recomputed on redraw
+  pairText(overlayData, ratio, short?) -> string,  // main thread: the status line, recomputed on redraw;
+                                                   // short: compact form used with live video
+  pairFeatures(image, p) -> f, pairMatch(fA, fB, p) -> {overlayData, text?},  // optional split of
+                                                   // runPair so photo A's features are kept (worker-safe)
 
   // kind 'page' (a separate page, e.g. ICP)
   href: 'icp.html',            // relative; opened as href?from=<lens query + hash>, camera stopped first
@@ -116,7 +122,7 @@ after the blurb. Everything is optional except the blurb.
 | `select` | `options: [{value, label}]` (label may be HTML), `value` | string; ≤ 5 options → segmented control, else `<select>` |
 | `toggle` | `value` | boolean |
 | `kernel3` | `value` (9 numbers, row-major, top row first), `presets?: [{label, value}]` | number[9], each clamped to ±32 |
-| `point` | `value: {x, y}`, `hint?` | `{x, y}` in 0–1 image coordinates (x right, y down), 3 decimals. Not a control: the row shows the hint (default "Tap the image to set the seed") and the value. A tap on the image (not a drag, not on a panel or the wipe handle) sets it and re-runs; on live video the tap freezes the frame first. At most one per technique. |
+| `point` | `value: {x, y}`, `hint?` | `{x, y}` in 0–1 image coordinates (x right, y down), 3 decimals. Not a control: the row shows the hint (default "Tap the image to set the seed") and the value. A tap on the image (not a drag, not on a panel or the wipe handle) sets it and re-runs; on live video it applies from the next slow-live job. At most one per technique. |
 
 Select options may be `[{value, label}]` or plain values. Any param may set `redrawOnly: true`
 (pair techniques): changing it calls `drawPair` again without recomputing, and it is left out of
@@ -175,6 +181,18 @@ when params change. Return (or resolve to):
 
 Without `image`, the original is shown under the overlay.
 
+**Slow-live.** On live video a still technique runs continuously: the shell grabs the current
+frame (long side ≤ `liveMaxSize`, else `maxSize`), runs `runStill` in the worker and, when the
+result is in, grabs the next frame, no sooner than the rate cap (View › Slow techniques: Auto =
+100 ms, or 2 / 1 / 0.5 Hz). At most one job is in flight and a running job is never cancelled for
+a newer frame; parameter changes and taps apply from the next job. A technique switch, or a freeze,
+replaces the running job. The processed side of the wipe shows the result with the frame it was
+computed from (the result `image`, or a copy of that frame under the overlay), so result and
+picture always match; the original side stays live. The top bar shows the result rate, the job
+image size and the display frame rate (`2.4 Hz · 320×240 · 30 fps`); there is no busy bar for
+these jobs. Freeze runs the technique once at `maxSize`, as on a photo. Keep `liveMaxSize` at
+320–480 for techniques that take more than ~20 ms at 640 px on a laptop, so phones keep up.
+
 ### Pair techniques: `runPair(imageA, imageB, p, helpers)`
 
 The sheet shows **Capture A** and **Capture B** (with thumbnails) and a **Matches / Recapture**
@@ -185,6 +203,17 @@ runs `runPair` in the worker (main-thread fallback as for stills), then shows a 
 canvas, sized to the part of the screen not covered by the bar and the sheet, and calls
 `drawPair` on it. `ImageData`-like objects in `overlayData.A.image` / `.B.image` are turned into
 real `ImageData` first. Recapture hides the canvas and returns to the camera.
+
+With live video, capturing A starts live matching: the B slot reads **B: live** and every cycle
+grabs the current frame as B (long side ≤ `liveMaxSize`, default 480), matches it with A and
+redraws the matches view, at the same rate cap as the still techniques. If the technique has
+`pairFeatures` and `pairMatch`, the worker keeps A's features (keyed by A's capture and the
+non-`redrawOnly` params), so a cycle costs B's features and the matching only; A is computed
+again only after a new capture or a parameter change. Tapping the slot switches to **B: hold**,
+which keeps the B on screen, so `redrawOnly` params (the ratio test) can be explored on a fixed
+pair; tapping again goes back to live. Recapture stops the cycles until Matches is tapped again.
+The text line shows the rate and `pairText(data, ratio, true)`. On a frozen frame, a photo or the
+test image, Capture B works as described above.
 
 `helpers`: `progress(fraction)` (drives the busy bar), `makeImage(w, h, data?)`,
 `toGrey(img) -> Float32Array` (0–255, BT.601), `rng(seed) -> () => [0, 1)` (mulberry32).
@@ -262,6 +291,12 @@ __lens.readOriginal()         // same for the working-resolution source
 __lens.waitStill()            // after renderOnce: Promise of the still- or pair-job result
 __lens.useTestImage()
 __lens.capture('A' | 'B')     // pair techniques: capture from the current source -> boolean
+                              // (live video: A starts live matching, B holds the grabbed frame)
+__lens.setBMode('live' | 'hold')  // live video with photo A: B follows the camera or is held -> boolean
+__lens.slowRate()             // -> {hz, ms, width, height, count, featA, live}: slow-live result rate,
+                              //    ms from grab to result, job image size, photo A feature runs
+__lens.liveStep()             // one slow-live cycle now (ignores the cap): Promise of slowRate(), or
+                              //    null when no still technique / live photo B is running on live video
 __lens.showPair(on)           // show / hide the matches view
 __lens.tapImage(clientX, clientY)  // as a tap on the image: sets a point param -> boolean
 ```

@@ -6,6 +6,7 @@ import { kmeans } from '../js/techniques/l3a.js';
 import { techniques, byId, lectureGroups } from '../js/techniques/index.js';
 import { makeTestImage } from '../js/testimage.js';
 import { makeHelpers } from '../js/stillhelpers.js';
+import { capMs, jobMaxSize, newRate, noteResult, rateLabel, runPairJob } from '../js/slowlive.js';
 
 let passed = 0;
 const failures = [];
@@ -264,6 +265,63 @@ await atest('sift-keypoints returns overlayData that survives structured cloning
   const back = structuredClone(out.overlayData);
   assert.equal(back.keypoints.length, out.overlayData.keypoints.length);
   assert.match(out.text, /keypoints/);
+});
+
+// ---- slow-live ---------------------------------------------------------------------------
+test('slow-live: rate cap, job size, sr page option', () => {
+  assert.equal(capMs('auto'), 100); assert.equal(capMs('2'), 500); assert.equal(capMs('1'), 1000);
+  assert.equal(capMs('0.5'), 2000); assert.equal(capMs('junk'), 100);
+  assert.equal(jobMaxSize({}, false), 640); assert.equal(jobMaxSize({}, true), 640);
+  assert.equal(jobMaxSize({ maxSize: 640, liveMaxSize: 320 }, true), 320);
+  assert.equal(jobMaxSize({ maxSize: 640, liveMaxSize: 320 }, false), 640);
+  assert.equal(jobMaxSize({ maxSize: 256, liveMaxSize: 320 }, true), 256);
+  for (const t of techniques) if (t.liveMaxSize) assert.ok(t.kind === 'still' || t.kind === 'pair', t.id + ' liveMaxSize');
+  for (const id of ['kmeans', 'sift-keypoints', 'hough-lines']) assert.ok(byId[id].liveMaxSize <= 480, id + ' heavy: small live size');
+  assert.equal(parseHash('#t=canny&sr=0.5', byId).globals.sr, '0.5');
+  assert.equal(parseHash('#t=canny&sr=7', byId).globals.sr, 'auto');
+  assert.ok(buildHash(byId.canny, paramDefaults(byId.canny), { ...GLOBAL_DEFAULTS, sr: '1' }).includes('sr=1'));
+  assert.ok(!buildHash(byId.canny, paramDefaults(byId.canny), GLOBAL_DEFAULTS).includes('sr='));
+});
+
+test('slow-live: rate record', () => {
+  const r = newRate();
+  assert.equal(rateLabel(r), '– Hz');
+  noteResult(r, 'kmeans', 1000, 900, 320, 240);
+  assert.equal(r.count, 1); assert.equal(r.ms, 100); assert.equal(rateLabel(r), '– Hz');
+  noteResult(r, 'kmeans', 1500, 1400, 320, 240);
+  assert.equal(r.hz, 2); assert.equal(rateLabel(r), '2.0 Hz');
+  noteResult(r, 'kmeans', 2500, 2400, 320, 240);   // 1 Hz interval, smoothed
+  assert.ok(Math.abs(r.hz - (0.7 * 2 + 0.3 * 1)) < 1e-9);
+  noteResult(r, 'hough-lines', 3000, 2950, 480, 360);   // another technique starts again
+  assert.equal(r.count, 1); assert.equal(r.hz, 0); assert.equal(r.width, 480);
+});
+
+await atest('slow-live: pair jobs reuse photo A features', async () => {
+  let featureRuns = 0, pairRuns = 0;
+  const t = {
+    id: 'fake', runPair: async () => { pairRuns++; return { text: 'whole' }; },
+    pairFeatures: async (im) => { featureRuns++; return { n: im.width }; },
+    pairMatch: async (fA, fB) => ({ text: `${fA.n}-${fB.n}` }),
+  };
+  const cache = { key: null, features: null };
+  const A = { width: 10 }, B = { width: 20 };
+  let r = await runPairJob(t, { imageA: A, imageB: B, aKey: '1|{}', params: {} }, {}, cache);
+  assert.equal(r.aComputed, true); assert.equal(r.res.text, '10-20'); assert.equal(featureRuns, 2);
+  r = await runPairJob(t, { imageA: A, imageB: { width: 30 }, aKey: '1|{}', params: {} }, {}, cache);
+  assert.equal(r.aComputed, false); assert.equal(r.res.text, '10-30'); assert.equal(featureRuns, 3);
+  r = await runPairJob(t, { imageA: { width: 11 }, imageB: B, aKey: '2|{}', params: {} }, {}, cache);
+  assert.equal(r.aComputed, true); assert.equal(r.res.text, '11-20');
+  r = await runPairJob(t, { imageA: A, imageB: B, params: {} }, {}, cache);   // no key: always computed
+  assert.equal(r.aComputed, true);
+  r = await runPairJob({ id: 'old', runPair: t.runPair }, { imageA: A, imageB: B, aKey: 'x', params: {} }, {}, cache);
+  assert.equal(r.res.text, 'whole'); assert.equal(pairRuns, 1);
+  // the real SIFT entry: split form gives the same result as runPair
+  const sm = byId['sift-matching'];
+  const img = makeTestImage(320, 240), p = paramDefaults(sm);
+  const whole = await sm.runPair(img, img, p, makeHelpers());
+  const split = await runPairJob(sm, { imageA: img, imageB: img, aKey: 'k', params: p }, makeHelpers(), { key: null });
+  assert.equal(split.res.text, whole.text);
+  assert.match(sm.pairText(split.res.overlayData, 0.75, true), /^\d+ of \d+ matches · A \d+ · B \d+ keypoints$/);
 });
 
 // ---- test image ------------------------------------------------------------------------

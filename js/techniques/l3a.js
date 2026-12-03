@@ -89,6 +89,7 @@ export const kmeansTech = {
   blurb: 'Groups pixels into k clusters by colour: assign each pixel to the nearest centre, move each centre to the mean of its pixels, repeat until nothing changes. Minimises Σ ‖<b>f</b><sub>p</sub> − <b>μ</b><sub>c(p)</sub>‖².',
   kind: 'still',
   maxSize: 640,
+  liveMaxSize: 320,
   params: [
     { id: 'k', label: 'k', type: 'range', min: 2, max: 8, step: 1, value: 4 },
     { id: 'feature', label: 'Feature', type: 'select', value: 'rgb',
