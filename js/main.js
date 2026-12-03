@@ -890,11 +890,13 @@ window.__lens = {
 
 // ---- AR mode (Chrome on ARCore phones; a greyed button elsewhere) ----------------------------
 try {
-  initXR({
+  const xr = initXR({
     state,
     root: document.getElementById('app'),
-    buttonHost: document.querySelector('#sheet .actions'),
+    buttonHost: document.getElementById('ar-row'),
     onEnter: () => { if (state.source === 'camera') cam.stopCamera(video); },   // ARCore needs the camera
     onExit: () => { if (state.source === 'camera' && !state.frozen) startCamera(state.facing); dirty = true; },
   });
+  const startAr = document.getElementById('start-ar');
+  xr.ready.then((r) => { if (r.supported && startAr) { startAr.hidden = false; startAr.addEventListener('click', () => xr.enter()); } });
 } catch (e) { console.error('[vision-lens xr] init failed:', e); }

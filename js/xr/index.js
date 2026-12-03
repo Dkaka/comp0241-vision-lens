@@ -128,7 +128,7 @@ export function initXR(api = {}) {
   const ready = detect().then((reason) => {
     D.supported = !reason; D.reason = reason;
     btn.disabled = false;
-    btn.textContent = 'AR';
+    btn.textContent = 'AR unavailable · tap for why';
     if (reason) {
       btn.classList.add('xr-unavail');
       btn.setAttribute('aria-disabled', 'true');

@@ -3,8 +3,10 @@
    fallbacks are given so the results sheet also works on a page without lens.css. */
 
 /* ---- enter button in the shell's action row --------------------------------------------- */
-.actions:has(> .xr-enter) { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
-.xr-enter.xr-unavail { color: var(--faint, #b8b8b8); border-color: var(--faint, #b8b8b8); }
+.ar-row { padding: 0 0 10px; flex: none; }
+.ar-row .xr-enter { width: 100%; background: var(--accent, #e30613); border-color: var(--accent, #e30613); color: #fff; }
+.ar-row .xr-enter.xr-unavail { background: transparent; color: var(--mute, #6b6b6b); border-color: var(--faint, #b8b8b8); }
+#start-ar { background: var(--accent, #e30613); border-color: var(--accent, #e30613); color: #fff; }
 
 /* ---- while the session runs, #app is the DOM-overlay root ------------------------------- */
 #app.xr-active { background: transparent; }
