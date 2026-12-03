@@ -10,7 +10,7 @@
 
 /* ---- while the session runs, #app is the DOM-overlay root ------------------------------- */
 #app.xr-active { background: transparent; }
-#app.xr-active #view, #app.xr-active #overlay, #app.xr-active #pair-view, #app.xr-active #start,
+#app.xr-active #video, #app.xr-active #view, #app.xr-active #overlay, #app.xr-active #pair-view, #app.xr-active #start,
 #app.xr-active #hist, #app.xr-active #hint, #app.xr-active #busy, #app.xr-active #still-text { display: none !important; }
 /* the shell's camera / photo / save buttons act on getUserMedia, which ARCore owns now;
    the AR panel has its own Exit button */
